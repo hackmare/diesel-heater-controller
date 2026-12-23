@@ -29,3 +29,7 @@ python3 -m unittest discover -s tests
 ```
 
 The draft targets API v1. Packages will use independent semantic versions. No release has been published.
+
+## License
+
+[MIT](LICENSE)
