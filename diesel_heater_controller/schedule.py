@@ -1,0 +1,211 @@
+"""Wall-clock scheduling. Deadlines are absolute. No catch-up outside the window."""
+
+import asyncio
+import json
+import logging
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .core import Conflict, encode, instant
+
+
+def minute(text):
+    if not isinstance(text, str) or not re.fullmatch(
+        r"(?:[01]\d|2[0-3]):[0-5]\d", text
+    ):
+        raise ValueError("Expected HH:MM")
+    return int(text[:2]) * 60 + int(text[3:])
+
+
+def check_profile(p):
+    if not isinstance(p, dict) or set(p) != {
+        "revision",
+        "enabled",
+        "zone",
+        "entries",
+        "windows",
+        "overrideUntil",
+    }:
+        raise ValueError("Profile fields")
+    if type(p["enabled"]) is not bool or type(p["revision"]) is not int:
+        raise ValueError("Invalid profile")
+    try:
+        ZoneInfo(p["zone"])
+    except ZoneInfoNotFoundError as e:
+        raise ValueError("Unknown zone") from e
+    if p["overrideUntil"] is not None:
+        instant(p["overrideUntil"])
+    if not all(
+        isinstance(p[k], list) and len(p[k]) <= 128 for k in ("entries", "windows")
+    ):
+        raise ValueError("Invalid list")
+    used = set()
+    periods = set()
+    for item in p["entries"] + p["windows"]:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid row")
+        if "targetC" in item and (
+            type(item["targetC"]) is not int or not 0 <= item["targetC"] <= 40
+        ):
+            raise ValueError("Invalid target")
+        if set(item) == {"at", "targetC"}:
+            key = instant(item["at"])
+            if key in used:
+                raise ValueError("Duplicate time")
+            used.add(key)
+            continue
+        if "days" not in item or not isinstance(item["days"], list) or not item["days"]:
+            raise ValueError("Missing days")
+        for day in item["days"]:
+            if type(day) is not int or not 0 <= day <= 6:
+                raise ValueError("Weekday")
+            if set(item) == {"days", "time", "targetC"}:
+                key = (day, minute(item["time"]))
+                if key in used:
+                    raise ValueError("Duplicate time")
+                used.add(key)
+            elif set(item) == {"days", "start", "end"}:
+                a, b = minute(item["start"]), minute(item["end"])
+                if a == b:
+                    raise ValueError("Empty window")
+                for i in range(a, b if b > a else b + 1440):
+                    m = (day * 1440 + i) % 10080
+                    if m in periods:
+                        raise ValueError("Overlapping windows")
+                    periods.add(m)
+            else:
+                raise ValueError("Invalid row")
+    if any("targetC" not in row for row in p["entries"]) or any(
+        "start" not in row for row in p["windows"]
+    ):
+        raise ValueError("Wrong list")
+
+
+def inside(profile, dt):
+    now = dt.weekday() * 1440 + dt.hour * 60 + dt.minute
+    if not profile["windows"]:
+        return True
+    for w in profile["windows"]:
+        a, b = minute(w["start"]), minute(w["end"])
+        if any((now - 1440 * d - a) % 10080 < (b - a) % 1440 for d in w["days"]):
+            return True
+    return False
+
+
+def due(p, now):
+    dt = datetime.fromtimestamp(now, ZoneInfo(p["zone"]))
+    if not p["enabled"]:
+        return None
+    if not inside(p, dt):
+        return None
+    if p["overrideUntil"] and instant(p["overrideUntil"]) > now:
+        return None
+    candidates = []
+    for e in p["entries"]:
+        if "at" in e:
+            t = instant(e["at"])
+            if t <= now < t + 60:
+                candidates.append((t, e["targetC"]))
+    if candidates:
+        return max(candidates)
+    if dt.fold:
+        return None
+    for e in p["entries"]:
+        if (
+            "days" in e
+            and dt.weekday() in e["days"]
+            and e["time"] == dt.strftime("%H:%M")
+        ):
+            t = dt.replace(second=0, microsecond=0).timestamp()
+            return t, e["targetC"]
+    return None
+
+
+class Schedule:
+    def __init__(self, h):
+        self.h = h
+        self.db = h.store.db
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,body TEXT)"
+        )
+        row = self.db.execute(
+            "SELECT body FROM profiles WHERE id=?", (h.id,)
+        ).fetchone()
+        self.profile = (
+            json.loads(row[0])
+            if row
+            else dict(
+                revision=0,
+                enabled=False,
+                zone="UTC",
+                entries=[],
+                windows=[],
+                overrideUntil=None,
+            )
+        )
+        self.saved_at = self.db.execute(
+            "SELECT COALESCE(MAX(at),0) FROM events WHERE heater=? AND kind='profile'",
+            (h.id,),
+        ).fetchone()[0]
+
+    def save(self, p):
+        check_profile(p)
+        if p["revision"] != self.profile["revision"]:
+            raise Conflict("Stale revision")
+        if (
+            p["enabled"]
+            and not self.h.driver.capabilities()["simulated"]
+            and self.h.binding.get("allowSchedule") is not True
+        ):
+            raise ValueError("Hardware scheduling disabled")
+        new = dict(p, revision=p["revision"] + 1)
+        self.db.execute(
+            "INSERT OR REPLACE INTO profiles VALUES (?,?)", (self.h.id, encode(new))
+        )
+        self.profile = new
+        self.saved_at = time.time()
+        self.h.store.emit(self.h.id, "profile", new)
+        return new
+
+    async def tick(self, now):
+        p = self.profile
+        if not p["enabled"]:
+            return
+        h = self.h
+        if (
+            not h.driver.capabilities()["simulated"]
+            and h.binding.get("allowSchedule") is not True
+        ):
+            return
+        event = due(p, now)
+        if not event:
+            return
+        t, value = event
+        if t < self.saved_at:
+            return
+        key = f"sched_{h.id}_{int(t * 1000)}"
+        if h.store.lookup(key):
+            return
+        if not h.snapshot()["connected"] and now < t + 50:
+            return
+        expiry = datetime.fromtimestamp(t, timezone.utc) + timedelta(seconds=60)
+        await h.command(
+            dict(
+                requestId=key,
+                expiresAt=expiry.isoformat(),
+                operation="setTargetC",
+                value=value,
+            ),
+            internal=True,
+            profile_revision=p["revision"],
+        )
+
+    async def run(self):
+        while True:
+            try:
+                await self.tick(time.time())
+            except Exception as exc:
+                logging.error("Scheduler %s: %s", self.h.id, type(exc).__name__)
+            await asyncio.sleep(0.5)

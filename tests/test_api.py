@@ -77,3 +77,25 @@ class API(unittest.IsolatedAsyncioTestCase):
 
         self.h.driver.apply = lose
         self.assertEqual((await self.h.command(cmd()))["status"], "unknown")
+
+    async def test_scheduler(self):
+        from datetime import timezone
+
+        path = "/v1/heaters/demo/profile"
+        p = await (await self.client.get(path, headers=self.auth)).json()
+        start = datetime.now(timezone.utc) + timedelta(seconds=0.1)
+        p.update(
+            enabled=True,
+            entries=[
+                dict(at=(start + timedelta(seconds=i)).isoformat(), targetC=v)
+                for i, v in [(0, 15), (1, 20)]
+            ],
+        )
+        self.assertEqual(
+            (await self.client.put(path, json=p, headers=self.auth)).status, 200
+        )
+        self.assertEqual(
+            (await self.client.put(path, json=p, headers=self.auth)).status, 409
+        )
+        await asyncio.sleep(2)
+        self.assertEqual(self.h.driver.writes, [("setTargetC", 15), ("setTargetC", 20)])

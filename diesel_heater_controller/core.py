@@ -141,6 +141,9 @@ class Heater:
         if not re.fullmatch("[a-z][a-z0-9_]{0,47}", name):
             raise ValueError("Invalid heater ID")
         self.id, self.driver, self.binding, self.store = name, connector, binding, store
+        from .schedule import Schedule
+
+        self.schedule = Schedule(self)
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.epoch = 0
@@ -189,7 +192,7 @@ class Heater:
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
 
-    async def command(self, cmd, *, internal=False):
+    async def command(self, cmd, *, internal=False, profile_revision=None):
         if not isinstance(cmd, dict) or set(cmd) != {
             "requestId",
             "operation",
@@ -223,6 +226,8 @@ class Heater:
             s = self.snapshot()
             if expiry <= time.time():
                 return end("rejected", "expired")
+            if internal and self.schedule.profile["revision"] != profile_revision:
+                return end("rejected", "profile changed")
             why = validate(s, op, v)
             if why:
                 return end("rejected", why)
