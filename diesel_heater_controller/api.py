@@ -1,0 +1,98 @@
+import asyncio
+import hmac
+
+from aiohttp import WSMsgType, web
+
+from .core import Conflict, encode
+
+
+def application(heaters, store, token):
+    if not isinstance(token, str) or len(token) < 32 or not token.isascii():
+        raise ValueError("Use a strong local token")
+
+    @web.middleware
+    async def auth(req, handler):
+        if req.headers.get("Origin") or not hmac.compare_digest(
+            req.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()
+        ):
+            raise web.HTTPUnauthorized()
+        try:
+            return await handler(req)
+        except Conflict as exc:
+            raise web.HTTPConflict(text=str(exc))
+        except (ValueError, TypeError, OverflowError):
+            raise web.HTTPBadRequest(text="Invalid request")
+
+    app = web.Application(middlewares=[auth], client_max_size=65536)
+
+    def device(req):
+        h = heaters.get(req.match_info["id"])
+        if not h:
+            raise web.HTTPNotFound()
+        return h
+
+    async def index(req):
+        return web.json_response([h.snapshot() for h in heaters.values()])
+
+    async def detail(req):
+        return web.json_response(device(req).snapshot())
+
+    async def history(req):
+        return web.json_response(
+            store.history(
+                device(req).id, max(1, min(3600, int(req.query.get("limit", 100))))
+            )
+        )
+
+    async def post(req):
+        cmd = await req.json()
+        return web.json_response(await device(req).command(cmd))
+
+    async def lookup(req):
+        r = store.lookup(req.match_info["key"])
+        if not r:
+            raise web.HTTPNotFound()
+        return web.json_response(r)
+
+    async def events(req):
+        ws = web.WebSocketResponse(heartbeat=20)
+        await ws.prepare(req)
+        q = asyncio.Queue(maxsize=128)
+        store.listeners.add(q)
+
+        async def send():
+            while (event := await q.get()) is not None:
+                await ws.send_str(encode(event))
+            await ws.close(code=1013)
+
+        task = asyncio.create_task(send())
+        try:
+            async for msg in ws:
+                if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    await ws.close(code=1008)
+        finally:
+            store.listeners.discard(q)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return ws
+
+    async def workers(app):
+        tasks = [asyncio.create_task(h.run()) for h in heaters.values()]
+        yield
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        store.db.close()
+
+    app.cleanup_ctx.append(workers)
+    app.add_routes(
+        [
+            web.get("/v1/heaters", index),
+            web.get("/v1/heaters/{id}", detail),
+            web.get("/v1/heaters/{id}/history", history),
+            web.post("/v1/heaters/{id}/commands", post),
+            web.get("/v1/commands/{key}", lookup),
+            web.get("/v1/events", events),
+        ]
+    )
+    return app

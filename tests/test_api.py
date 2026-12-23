@@ -1,0 +1,79 @@
+import asyncio
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from diesel_heater_controller.api import application
+from diesel_heater_controller.connector import Simulator
+from diesel_heater_controller.core import Heater, Store
+
+
+def cmd(key="a", op="setTargetC", v=20, seconds=20):
+    return dict(
+        requestId=key,
+        operation=op,
+        value=v,
+        expiresAt=(datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(),
+    )
+
+
+class API(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = Store(":memory:")
+        self.h = Heater("demo", Simulator(), {}, self.db)
+        self.token = "a" * 40
+        self.auth = {"Authorization": "Bearer " + self.token}
+        self.client = TestClient(
+            TestServer(application({"demo": self.h}, self.db, self.token))
+        )
+        await self.client.start_server()
+        await asyncio.wait_for(self.h.changed.wait(), 1)
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    async def test_round_trip(self):
+        c = self.client
+        self.assertEqual((await c.get("/v1/heaters")).status, 401)
+        ws = await c.ws_connect("/v1/events", headers=self.auth)
+        path = "/v1/heaters/demo/commands"
+        payload = cmd()
+        for _ in range(2):
+            r = await c.post(path, json=payload, headers=self.auth)
+            self.assertEqual((await r.json())["status"], "verified")
+        self.assertEqual(len(self.h.driver.writes), 1)
+        self.assertEqual(
+            (await c.post(path, json=cmd(v=21), headers=self.auth)).status, 409
+        )
+        self.assertEqual((await ws.receive_json())["data"]["status"], "pending")
+        self.assertEqual(
+            (await (await c.get("/v1/commands/a", headers=self.auth)).json())["status"],
+            "verified",
+        )
+        self.assertEqual(
+            (await (await c.get("/v1/heaters/demo", headers=self.auth)).json())[
+                "state"
+            ],
+            "off",
+        )
+        await ws.close()
+
+    async def test_reject(self):
+        for item in [
+            cmd("x", v=True),
+            cmd("y", seconds=-1),
+            cmd("z", "setGear", 4),
+            cmd("p", v=999),
+        ]:
+            self.assertEqual((await self.h.command(item))["status"], "rejected")
+        self.h.publish(None)
+        self.assertEqual((await self.h.command(cmd()))["status"], "rejected")
+        self.assertFalse(self.h.driver.writes)
+
+    async def test_link_loss(self):
+        async def lose(*args):
+            self.h.publish(None)
+
+        self.h.driver.apply = lose
+        self.assertEqual((await self.h.command(cmd()))["status"], "unknown")
