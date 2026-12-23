@@ -39,6 +39,7 @@ class Store:
         CREATE INDEX IF NOT EXISTS timeline ON events(heater,seq);
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, input TEXT, result TEXT);
         """)
+        self.next_cleanup = 0
         self.listeners = set()
         for key, result in self.db.execute(
             "SELECT id,result FROM commands WHERE json_extract(result,'$.status')='pending'"
@@ -47,6 +48,12 @@ class Store:
             self.complete(r, "unknown", "service restarted before confirmation")
 
     def emit(self, heater, kind, body):
+        if time.time() >= self.next_cleanup:
+            self.db.execute(
+                "DELETE FROM events WHERE kind='snapshot' AND at<?",
+                (time.time() - 7 * 86400,),
+            )
+            self.next_cleanup = time.time() + 3600
         seq = self.db.execute(
             "INSERT INTO events(heater,kind,at,body) VALUES (?,?,?,?)",
             (heater, kind, time.time(), encode(body)),

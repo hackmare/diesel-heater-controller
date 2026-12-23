@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import json
 import os
 import secrets
@@ -58,7 +59,11 @@ def main():
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
         parser.error("Config must be private (chmod 600)")
     config = json.loads(path.read_text())
-    web.run_app(build(config), host="127.0.0.1", port=config["port"], access_log=None)
+    with open(config["database"] + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        web.run_app(
+            build(config), host="127.0.0.1", port=config["port"], access_log=None
+        )
 
 
 if __name__ == "__main__":
