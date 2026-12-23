@@ -59,3 +59,35 @@ Exercise early wake, expired windows, restart, duplicate requests, lost links,
 manual changes, daylight saving transitions and conflicts with rest windows.
 Keep autonomous writes disabled until timer precedence, override rules, safe
 operating conditions and failure notification are tested on the intended host.
+
+## Implemented schedule semantics
+
+Send Authorization with the Bearer token from the private configuration. GET
+/v1/heaters/{id}/history?limit=100 returns chronological events (up to 3600).
+Snapshots are retained for seven days. Command records persist. A missed
+schedule has status missed and a null attemptedAt. Startup audits up to seven
+days of elapsed eligible changes under the latest active profile. No external
+alarm delivery is guaranteed. A verified start can indicate starting and a
+verified stop can indicate cooling. Neither proves the transition finished.
+
+Example full profile for a new simulator, using Monday 0 through Sunday 6.
+
+```json
+{
+  "revision": 0, "zone": "America/Vancouver", "enabled": true,
+  "overrideUntil": null, "windows": [],
+  "entries": [
+    {"days":[0,1,2,3,4,5,6],"time":"04:00","targetC":15},
+    {"days":[0,1,2,3,4,5,6],"time":"07:00","targetC":20}
+  ]
+}
+```
+
+Use the latest revision from GET when replacing a profile. A one-time entry
+uses at (ISO timestamp with offset) and targetC. It takes priority while due.
+Weekly times skip nonexistent minutes and use the first occurrence of repeated
+minutes. Each due change has a 60-second submission window. A manual change
+does not cancel future entries. Use overrideUntil with an offset to pause.
+A window such as `{"days":[0],"start":"22:00","end":"05:00"}` permits
+scheduled target changes until Tuesday 05:00 exclusive. Overlaps are rejected.
+Windows never turn a heater off. There is no factory timer programming.

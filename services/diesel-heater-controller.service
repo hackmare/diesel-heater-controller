@@ -1,0 +1,21 @@
+[Unit]
+Description=Local diesel heater controller
+After=bluetooth.service time-sync.target
+Wants=time-sync.target
+
+[Service]
+User=heater
+StateDirectory=diesel-heater
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/diesel-heater
+ExecStart=/opt/diesel-heater/bin/heaterctl serve /var/lib/diesel-heater/config.json
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
