@@ -1,7 +1,8 @@
 """A connector publishes complete observations, never optimistic command results."""
 
 import asyncio
-from typing import AsyncIterator, Protocol
+from collections.abc import AsyncIterator
+from typing import Protocol
 
 
 class Connector(Protocol):
@@ -18,27 +19,27 @@ class Simulator:
         self.live = False
         self.writes = []
         self.wake = asyncio.Event()
-        self.data = dict(
-            state="off",
-            mode=None,
-            targetC=18,
-            gear=None,
-            ambientC=20,
-            bodyC=36,
-            supplyV=25.5,
-            autoStartStop=False,
-            fault=None,
-        )
+        self.data = {
+            "state": "off",
+            "mode": None,
+            "targetC": 18,
+            "gear": None,
+            "ambientC": 20,
+            "bodyC": 36,
+            "supplyV": 25.5,
+            "autoStartStop": False,
+            "fault": None,
+        }
 
     def capabilities(self):
-        return dict(
-            temperatureControl=True,
-            gearRange=[1, 10],
-            targetRangeC=[0, 40],
-            autoStartStop=True,
-            factoryTimers=None,
-            simulated=True,
-            operations=[
+        return {
+            "temperatureControl": True,
+            "gearRange": [1, 10],
+            "targetRangeC": [0, 40],
+            "autoStartStop": True,
+            "factoryTimers": None,
+            "simulated": True,
+            "operations": [
                 "setTargetC",
                 "setGear",
                 "setMode",
@@ -46,7 +47,7 @@ class Simulator:
                 "start",
                 "stop",
             ],
-        )
+        }
 
     async def discover(self):
         return [{"name": "simulator"}]

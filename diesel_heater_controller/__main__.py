@@ -46,12 +46,12 @@ def main():
     if args.action == "init":
         with path.open("x") as f:
             json.dump(
-                dict(
-                    token=secrets.token_urlsafe(32),
-                    database=str(path.with_suffix(".sqlite")),
-                    port=8765,
-                    heaters={"demo": {"connector": "simulator"}},
-                ),
+                {
+                    "token": secrets.token_urlsafe(32),
+                    "database": str(path.with_suffix(".sqlite")),
+                    "port": 8765,
+                    "heaters": {"demo": {"connector": "simulator"}},
+                },
                 f,
                 indent=2,
             )

@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .core import Conflict, encode, instant
@@ -45,7 +45,7 @@ def check_profile(p):
     periods = set()
     for item in p["entries"] + p["windows"]:
         if not isinstance(item, dict):
-            raise ValueError("Invalid row")
+            raise TypeError("Invalid row")
         if "targetC" in item and (
             type(item["targetC"]) is not int or not 0 <= item["targetC"] <= 40
         ):
@@ -136,19 +136,75 @@ class Schedule:
         self.profile = (
             json.loads(row[0])
             if row
-            else dict(
-                revision=0,
-                enabled=False,
-                zone="UTC",
-                entries=[],
-                windows=[],
-                overrideUntil=None,
-            )
+            else {
+                "revision": 0,
+                "enabled": False,
+                "zone": "UTC",
+                "entries": [],
+                "windows": [],
+                "overrideUntil": None,
+            }
         )
         self.saved_at = self.db.execute(
             "SELECT COALESCE(MAX(at),0) FROM events WHERE heater=? AND kind='profile'",
             (h.id,),
         ).fetchone()[0]
+
+        self.checked = self.saved_at
+
+    def audit_gap(self, now):
+        # Reconstruct elapsed windows without ever calling a driver. The
+        # command ledger distinguishes completed attempts from missed ones.
+        start = max(self.checked, now - 7 * 86400)
+        end = now - 60
+        if end < start:
+            return
+        p, h = self.profile, self.h
+        zone = ZoneInfo(p["zone"])
+        times = set()
+        for entry in p["entries"]:
+            if "at" in entry:
+                times.add(instant(entry["at"]))
+                continue
+            day = datetime.fromtimestamp(start, zone).date()
+            last = datetime.fromtimestamp(end, zone).date()
+            while day <= last:
+                if day.weekday() in entry["days"]:
+                    local = datetime.fromisoformat(f"{day}T{entry['time']}").replace(
+                        tzinfo=zone
+                    )
+                    stamp = local.timestamp()
+                    if datetime.fromtimestamp(stamp, zone) == local:
+                        times.add(stamp)
+                day += timedelta(days=1)
+        for stamp in sorted(times):
+            if not start <= stamp <= end:
+                continue
+            event = due(p, stamp)
+            if not event or event[0] != stamp:
+                continue
+            key = f"sched_{h.id}_{int(stamp * 1000)}"
+            if h.store.lookup(key):
+                continue
+            expiry = datetime.fromtimestamp(stamp + 60, UTC).isoformat()
+            result = {
+                "requestId": key,
+                "heaterId": h.id,
+                "operation": "setTargetC",
+                "value": event[1],
+                "attemptedAt": None,
+                "expiresAt": expiry,
+            }
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(
+                    "INSERT INTO commands VALUES (?,?,?)",
+                    (key, encode(result), encode(result)),
+                )
+                h.store.complete(
+                    result, "missed", "schedule elapsed without submission"
+                )
+        self.checked = end
 
     def save(self, p):
         check_profile(p)
@@ -165,7 +221,7 @@ class Schedule:
             "INSERT OR REPLACE INTO profiles VALUES (?,?)", (self.h.id, encode(new))
         )
         self.profile = new
-        self.saved_at = time.time()
+        self.checked = self.saved_at = time.time()
         self.h.store.emit(self.h.id, "profile", new)
         return new
 
@@ -179,6 +235,8 @@ class Schedule:
             and h.binding.get("allowSchedule") is not True
         ):
             return
+        if now - self.checked >= 61:
+            self.audit_gap(now)
         event = due(p, now)
         if not event:
             return
@@ -190,14 +248,14 @@ class Schedule:
             return
         if not h.snapshot()["connected"] and now < t + 50:
             return
-        expiry = datetime.fromtimestamp(t, timezone.utc) + timedelta(seconds=60)
+        expiry = datetime.fromtimestamp(t, UTC) + timedelta(seconds=60)
         await h.command(
-            dict(
-                requestId=key,
-                expiresAt=expiry.isoformat(),
-                operation="setTargetC",
-                value=value,
-            ),
+            {
+                "requestId": key,
+                "expiresAt": expiry.isoformat(),
+                "operation": "setTargetC",
+                "value": value,
+            },
             internal=True,
             profile_revision=p["revision"],
         )
@@ -206,6 +264,8 @@ class Schedule:
         while True:
             try:
                 await self.tick(time.time())
-            except Exception as exc:
-                logging.error("Scheduler %s: %s", self.h.id, type(exc).__name__)
+            except Exception as exc:  # noqa: BLE001 - isolate each heater task
+                logging.getLogger(__name__).error(
+                    "Scheduler %s: %s", self.h.id, type(exc).__name__
+                )
             await asyncio.sleep(0.5)

@@ -4,13 +4,13 @@ import logging
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .connector import Connector
 
 
 def utc():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def encode(obj):
@@ -19,7 +19,7 @@ def encode(obj):
 
 def instant(value):
     if not isinstance(value, str):
-        raise ValueError("Expected timestamp")
+        raise TypeError("Expected timestamp")
     dt = datetime.fromisoformat(value)
     if not dt.tzinfo:
         raise ValueError("Include a time zone")
@@ -58,7 +58,7 @@ class Store:
             "INSERT INTO events(heater,kind,at,body) VALUES (?,?,?,?)",
             (heater, kind, time.time(), encode(body)),
         ).lastrowid
-        event = dict(sequence=seq, heaterId=heater, type=kind, data=body)
+        event = {"sequence": seq, "heaterId": heater, "type": kind, "data": body}
         for q in tuple(self.listeners):
             if q.full():
                 self.listeners.discard(q)
@@ -73,7 +73,9 @@ class Store:
             "SELECT seq,kind,body FROM events WHERE heater=? ORDER BY seq DESC LIMIT ?",
             (heater, limit),
         )
-        return [dict(sequence=i, type=k, data=json.loads(b)) for i, k, b in rows][::-1]
+        return [{"sequence": i, "type": k, "data": json.loads(b)} for i, k, b in rows][
+            ::-1
+        ]
 
     def lookup(self, key, payload=None):
         row = self.db.execute(
@@ -156,7 +158,12 @@ class Heater:
         self.epoch = 0
         self.last = None
         self.revision = 0
-        self.data = dict(state="unknown", mode=None, fault=None, observedAt=None)
+        self.data = {
+            "state": "unknown",
+            "mode": None,
+            "fault": None,
+            "observedAt": None,
+        }
 
     def snapshot(self):
         return dict(
@@ -188,14 +195,16 @@ class Heater:
                     item = await asyncio.wait_for(anext(stream), 7)
                     self.publish(item)
                     delay = 1
-            except Exception as exc:
-                logging.warning("%s disconnected (%s)", self.id, type(exc).__name__)
+            except Exception as exc:  # noqa: BLE001 - isolate each heater task
+                logging.getLogger(__name__).warning(
+                    "%s disconnected (%s)", self.id, type(exc).__name__
+                )
             finally:
                 self.publish(None)
                 try:
                     await asyncio.wait_for(self.driver.disconnect(), 5)
-                except Exception:
-                    logging.warning("%s disconnect failed", self.id)
+                except Exception:  # noqa: BLE001 - isolate transport failures
+                    logging.getLogger(__name__).warning("%s disconnect failed", self.id)
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
 
@@ -213,6 +222,9 @@ class Heater:
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key)
             or (not internal and key.startswith("sched_"))
             or not isinstance(op, str)
+            or not re.fullmatch(r"[A-Za-z]{1,40}", op)
+            or type(v) not in (str, int, bool, float)
+            or (isinstance(v, str) and len(v) > 32)
         ):
             raise ValueError("Invalid request")
         expiry = instant(cmd["expiresAt"])
@@ -255,5 +267,5 @@ class Heater:
                             return end("verified", "device readback")
                         self.changed.clear()
                         await self.changed.wait()
-            except Exception:
+            except Exception:  # noqa: BLE001 - isolate transport failures
                 return end("unknown", "no confirmed readback")
