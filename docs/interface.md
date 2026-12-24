@@ -1,0 +1,93 @@
+# Controller interface v1 draft
+
+The controller runs independently of Signal K. It is the single owner of schedules,
+operator overrides, device connections and command history. A factory controller
+retains ignition, combustion control, protection and cooldown.
+
+## Connector contract
+
+Each installed connector implements the following asynchronous operations.
+
+| Operation | Responsibility |
+| --- | --- |
+| discover() | Return candidate devices without writes. Keep transport identifiers local. |
+| connect(binding) | Authenticate the configured device and verify its identity. |
+| capabilities() | Return supported operations, ranges and units for this device. |
+| observe() | Stream timestamped snapshots and connection changes. |
+| apply(command) | Attempt one supported change and return submission status. |
+| disconnect() | Release transport resources without changing heater operation. |
+
+Use the same contract for a simulator, including simulated disconnections. One
+connector owns transport reconnects with bounded backoff. After reconnecting,
+refresh the state before accepting a command. Never replay a queued start or
+blindly retry a toggle. An unsupported operation fails without a device write.
+
+## Local API
+
+The first draft uses an authenticated, host-local API. The client has no access to
+Bluetooth credentials. Use logical heater IDs and UTC timestamps. The API uses
+degrees Celsius and volts. A Signal K adapter converts to its destination units.
+
+- GET /v1/heaters returns snapshots like [this synthetic example](example.json).
+- GET /v1/heaters/{id} returns one snapshot. A disconnected device has stale
+  observations, never an inferred off state. Unknown values are null. A missing
+  fault code alone does not establish safe operation.
+- WS /v1/events publishes snapshot and command events with increasing sequence
+  numbers. Fetch fresh snapshots after a gap or reconnect.
+- POST /v1/heaters/{id}/commands accepts a unique requestId, expiresAt, operation
+  and value. For example, setTargetC with value 18 requests an absolute target.
+  Other capability-dependent operations include setGear, setAutoStartStop,
+  setMode, start and stop. Never infer a start or mode change from a setpoint.
+  Document that factory Auto Start/Stop can independently trigger ignition.
+- GET /v1/commands/{requestId} returns pending, verified, rejected, failed or
+  unknown, with timestamps and a reason. Duplicate identical requests return
+  the recorded result. Reject ID reuse with different content. Only fresh
+  device readback can verify a change. Lost acknowledgement means unknown.
+- GET and PUT /v1/heaters/{id}/profile read and replace the desired schedule
+  with a revision check. Store an IANA time zone, weekly operating windows,
+  temperature changes and override expiry separately from observations.
+
+States include off, standby, starting, running, cooling, fault and unknown.
+Mode is thermostat, gear, ventilation or null. Retain a reported thermostat
+target when off. Never display a fault code as a setpoint.
+
+## First acceptance tests
+
+Run a simulated reduction followed by a scheduled increase with Signal K and
+interactive assistants absent. Record due time, attempt, readback and outcome.
+Exercise early wake, expired windows, restart, duplicate requests, lost links,
+manual changes, daylight saving transitions and conflicts with rest windows.
+Keep autonomous writes disabled until timer precedence, override rules, safe
+operating conditions and failure notification are tested on the intended host.
+
+## Implemented schedule semantics
+
+Send Authorization with the Bearer token from the private configuration. GET
+/v1/heaters/{id}/history?limit=100 returns chronological events (up to 3600).
+Snapshots are retained for seven days. Command records persist. A missed
+schedule has status missed and a null attemptedAt. Startup audits up to seven
+days of elapsed eligible changes under the latest active profile. No external
+alarm delivery is guaranteed. A verified start can indicate starting and a
+verified stop can indicate cooling. Neither proves the transition finished.
+
+Example full profile for a new simulator, using Monday 0 through Sunday 6.
+
+```json
+{
+  "revision": 0, "zone": "America/Vancouver", "enabled": true,
+  "overrideUntil": null, "windows": [],
+  "entries": [
+    {"days":[0,1,2,3,4,5,6],"time":"04:00","targetC":15},
+    {"days":[0,1,2,3,4,5,6],"time":"07:00","targetC":20}
+  ]
+}
+```
+
+Use the latest revision from GET when replacing a profile. A one-time entry
+uses at (ISO timestamp with offset) and targetC. It takes priority while due.
+Weekly times skip nonexistent minutes and use the first occurrence of repeated
+minutes. Each due change has a 60-second submission window. A manual change
+does not cancel future entries. Use overrideUntil with an offset to pause.
+A window such as `{"days":[0],"start":"22:00","end":"05:00"}` permits
+scheduled target changes until Tuesday 05:00 exclusive. Overlaps are rejected.
+Windows never turn a heater off. There is no factory timer programming.

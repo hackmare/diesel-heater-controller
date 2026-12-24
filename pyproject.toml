@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diesel-heater-controller"
+version = "0.1.0.dev0"
+description = "Local diesel heater controller and simulator"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.11,<4"]
+license = "MIT"
+readme = "README.md"
+
+[project.scripts]
+heaterctl = "diesel_heater_controller.__main__:main"
+
+[tool.setuptools]
+packages = ["diesel_heater_controller"]
