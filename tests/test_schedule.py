@@ -20,6 +20,33 @@ def profile(**update):
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_zone_inputs_and_local_trigger(self):
+        from diesel_heater_controller.connector import Simulator
+        from diesel_heater_controller.core import Heater, Store
+
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        schedule = Heater("demo", Simulator(), {}, store).schedule
+        for value, key, hour in [
+            ("UTC", "UTC", 4),
+            (" america/vancouver ", "America/Vancouver", 11),
+            ("America/Vancouver", "America/Vancouver", 11),
+            ("UTC-7", "Etc/GMT+7", 11),
+            ("utc-07:00", "Etc/GMT+7", 11),
+            ("UTC+2", "Etc/GMT-2", 2),
+        ]:
+            with self.subTest(value=value):
+                schedule.save(
+                    profile(zone=value, revision=schedule.profile["revision"])
+                )
+                schedule = Heater("demo", Simulator(), {}, store).schedule
+                self.assertEqual(schedule.profile["zone"], key)
+                t = instant(f"2025-07-01T{hour:02d}:00:00Z")
+                self.assertEqual(due(schedule.profile, t), (t, 15))
+        for bad in ["UTC-99", "UTC+05:45", "America/Unknown", None, ""]:
+            with self.assertRaises(ValueError):
+                check_profile(profile(zone=bad))
+
     def test_window(self):
         p = profile(windows=[{"days": [0], "start": "22:00", "end": "05:00"}])
         check_profile(p)
@@ -46,9 +73,10 @@ class ScheduleTest(unittest.TestCase):
 
 class RecoveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_missed_when_service_down(self):
-        from diesel_heater_controller.core import Heater, Store
-        from diesel_heater_controller.connector import Simulator
         from unittest.mock import patch
+
+        from diesel_heater_controller.connector import Simulator
+        from diesel_heater_controller.core import Heater, Store
 
         store = Store(":memory:")
         self.addCleanup(store.db.close)
@@ -65,10 +93,11 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(results[0]["attemptedAt"])
 
     def test_duplicate_radio_binding_rejected_before_connection(self):
+        from unittest.mock import Mock, patch
+
         from diesel_heater_controller.__main__ import build
         from diesel_heater_controller.connector import Simulator
         from diesel_heater_controller.core import Store
-        from unittest.mock import Mock, patch
 
         store = Store(":memory:")
         self.addCleanup(store.db.close)
