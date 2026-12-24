@@ -175,6 +175,7 @@ class Heater:
         self.changed = asyncio.Event()
         self.epoch = 0
         self.last = None
+        self.link_since = None
 
         self.maintenance = Maintenance(self)
         self.revision = 0
@@ -203,6 +204,8 @@ class Heater:
             self.epoch += 1
             self.last = None
         else:
+            if self.last is None or now - self.last >= 7:
+                self.link_since = time.time()
             # A changed setpoint on a continuous live link can come from the
             # physical panel. Exclude our own in-flight command readbacks.
             if (
@@ -289,9 +292,9 @@ class Heater:
         why = validate(s, op, v)
         if why:
             return end("rejected", why)
-        if not internal and op in ("setTargetC", "stop", "setMode"):
+        if not internal and op in ("setTargetC", "start", "stop", "setMode"):
             # An operator command after saving wins over a pending profile update.
-            self.schedule.note_manual()
+            self.schedule.note_manual(op)
         if matches(s, op, v):
             return end("verified", "already set")
         epoch, rev = self.epoch, self.revision

@@ -3,7 +3,7 @@ Standalone diesel heater service for temperature profiles, schedules, telemetry 
 
 ## Project status
 
-The development build includes a simulator, authenticated local API, SQLite command history and per-heater scheduling. Start with the [simulator and service guide](docs/operations.md). A scheduled setpoint may trigger factory Auto Start/Stop. Windows restrict scheduled changes only. Physical rest periods remain under factory control.
+The development build includes a simulator, authenticated local API, SQLite command history and per-heater scheduling. Start with the [simulator and service guide](docs/operations.md). A scheduled setpoint may trigger factory Auto Start/Stop. Windows restrict scheduled changes only. Explicit [scheduled starts and stops](docs/interface.md#timed-settings-and-scheduled-power) require a working controller and connection. A missed stop can leave the heater running.
 
 **Saving an enabled weekly profile may immediately adjust a running thermostat.** See [current weekly target](docs/interface.md#current-weekly-target) for manual changes and safety checks.
 
