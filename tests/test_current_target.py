@@ -175,3 +175,68 @@ class SaveCurrent(unittest.IsolatedAsyncioTestCase):
         self.schedule.save(p)
         await self.schedule.tick(self.now + 61)
         self.assertFalse(self.h.driver.writes)
+
+    async def manual(self, value):
+        return await self.h.command(
+            {
+                "requestId": "manual_change",
+                "operation": "setTargetC",
+                "value": value,
+                "expiresAt": "2026-12-26T00:00:00Z",
+            }
+        )
+
+    async def test_manual_then_save_then_panel_then_midnight(self):
+        await self.manual(20)
+        self.clock.return_value = self.now + 1
+        self.schedule.save(daily())
+        await self.schedule.tick(self.now + 1)
+        self.assertEqual(self.h.data["targetC"], 25)
+        self.clock.return_value = self.now + 2
+        self.schedule.save(self.schedule.profile)
+        self.h.publish(dict(self.h.data, targetC=22))
+        await self.schedule.tick(self.now + 3)
+        self.assertEqual(self.h.data["targetC"], 22)
+        self.clock.return_value = midnight = local("2026-12-25T00:00")
+        await self.schedule.tick(midnight)
+        self.assertEqual(self.h.data["targetC"], 19)
+
+    async def test_manual_during_due_minute_survives_reconnect_and_restart(self):
+        from diesel_heater_controller.core import Heater
+
+        self.schedule.save(daily())
+        midnight = local("2026-12-25T00:00")
+        self.clock.return_value = midnight + 3
+        self.assertEqual((await self.manual(21))["reason"], "already set")
+        self.h.publish(None)
+        self.h.publish(self.h.driver.data)
+        await self.schedule.tick(midnight + 4)
+        self.h = Heater("test", self.h.driver, {}, self.h.store)
+        self.h.publish(self.h.driver.data)
+        await self.h.schedule.tick(midnight + 5)
+        self.assertFalse(self.h.driver.writes)
+        self.clock.return_value = midnight + 3600
+        await self.h.schedule.tick(midnight + 3600)
+        self.assertEqual(self.h.driver.writes, [("setTargetC", 17)])
+
+    async def test_rejected_manual_does_not_cancel_save(self):
+        self.schedule.save(daily())
+        self.assertEqual((await self.manual(99))["status"], "rejected")
+        await self.schedule.tick(self.now)
+        self.assertEqual(self.h.data["targetC"], 25)
+
+    async def test_newer_weekly_beats_earlier_one_time_within_minute(self):
+        from datetime import UTC
+
+        midnight = local("2026-12-25T00:00")
+        p = daily()
+        p["entries"].append(
+            {
+                "at": datetime.fromtimestamp(midnight - 10, UTC).isoformat(),
+                "targetC": 23,
+            }
+        )
+        self.schedule.save(p)
+        self.clock.return_value = midnight
+        await self.schedule.tick(midnight)
+        self.assertEqual(self.h.data["targetC"], 19)

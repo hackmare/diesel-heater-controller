@@ -74,10 +74,17 @@ connected, fault-free running thermostat with scheduling and setpoint control
 permitted, a save requests the current weekly target once on the next tick.
 For example, saving at 14:50 with entries 07:00 → 25°C and 00:00 → 19°C
 requests 25°C now, then 19°C at midnight. The save can supersede an earlier
-manual setting. A later manual target, stop or mode command through the
-controller cancels the pending save adjustment. The controller does not
-continuously enforce the target. A new scheduled change still takes effect
-at its appointed time.
+manual setting. A later valid manual target, stop or mode command through
+the controller cancels the pending adjustment, even if already set. A
+change in reported thermostat target on a continuous live link also counts
+as manual when no command is in progress. The controller cannot date panel
+changes made while disconnected.
+
+The latest setting wins per heater. A manual adjustment at 14:51 to 21°C
+holds until the next change at midnight or another profile save. Even if
+an earlier change is still within its 60-second submission window, it cannot
+overwrite that adjustment after a restart or reconnect. Rejected commands
+do not take priority. The controller does not continuously enforce the target.
 
 This additional request expires after 60 seconds. It is dropped on connection
 loss or restart. It never starts a stopped heater or changes modes. One-time
@@ -121,7 +128,8 @@ Example full profile for a new simulator, using Monday 0 through Sunday 6.
 ```
 
 Use the latest revision from GET when replacing a profile. A one-time entry
-uses at (ISO timestamp with offset) and targetC. It takes priority while due.
+uses at (ISO timestamp with offset) and targetC. When submission
+windows overlap, the later time wins. A one-time entry wins an exact tie.
 Weekly times skip nonexistent minutes and use the first occurrence of repeated
 minutes. Each due change has a 60-second submission window. A manual change
 does not cancel future entries. Use overrideUntil with an offset to pause.

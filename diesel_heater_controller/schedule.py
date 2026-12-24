@@ -156,10 +156,9 @@ def due(p, now):
             t = instant(e["at"])
             if t <= now < t + 60:
                 candidates.append((t, e["targetC"]))
-    if candidates:
-        return max(candidates)
+    latest = max(candidates, default=None)
     if dt.fold:
-        return None
+        return latest
     for e in p["entries"]:
         if (
             "days" in e
@@ -167,8 +166,9 @@ def due(p, now):
             and e["time"] == dt.strftime("%H:%M")
         ):
             t = dt.replace(second=0, microsecond=0).timestamp()
-            return t, e["targetC"]
-    return None
+            if latest is None or t > latest[0]:
+                return t, e["targetC"]
+    return latest
 
 
 class Schedule:
@@ -201,6 +201,26 @@ class Schedule:
         self.checked = self.saved_at
         self._weekly_key = None
         self.pending_save = None
+
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS manual_settings("
+            "heater TEXT PRIMARY KEY, revision INTEGER, at REAL)"
+        )
+        row = self.db.execute(
+            "SELECT at FROM manual_settings WHERE heater=? AND revision=?",
+            (h.id, self.profile["revision"]),
+        ).fetchone()
+        self.manual_at = row[0] if row else None
+
+    def note_manual(self):
+        if not self.profile["enabled"]:
+            return
+        self.pending_save = None
+        self.manual_at = time.time()
+        self.db.execute(
+            "INSERT OR REPLACE INTO manual_settings VALUES (?,?,?)",
+            (self.h.id, self.profile["revision"], self.manual_at),
+        )
 
     def current_weekly(self, now):
         p = self.profile
@@ -277,7 +297,12 @@ class Schedule:
                     (key, encode(result), encode(result)),
                 )
                 h.store.complete(
-                    result, "missed", "schedule elapsed without submission"
+                    result,
+                    "missed",
+                    "superseded by manual setting"
+                    if self.manual_at is not None
+                    and stamp <= self.manual_at < stamp + 60
+                    else "schedule elapsed without submission",
                 )
         self.checked = end
 
@@ -296,6 +321,7 @@ class Schedule:
             "INSERT OR REPLACE INTO profiles VALUES (?,?)", (self.h.id, encode(new))
         )
         self.profile = new
+        self.manual_at = None
         self.checked = self.saved_at = time.time()
         # A new profile is an explicit edit, not a replay of past commands.
         # Only consider a live running thermostat at the time of the save.
@@ -318,6 +344,13 @@ class Schedule:
         )
 
     async def tick(self, now):
+        # Decide precedence under the same lock used by commands and profile edits.
+        if self.h.lock.locked():
+            return
+        async with self.h.lock:
+            await self._tick_locked(now)
+
+    async def _tick_locked(self, now):
         p = self.profile
         if not p["enabled"]:
             return
@@ -333,16 +366,16 @@ class Schedule:
         pending, self.pending_save = self.pending_save, None
         if event and event[0] >= self.saved_at:
             t, value = event
+            if self.manual_at is not None and self.manual_at >= t:
+                return
             key = f"sched_{h.id}_{int(t * 1000)}"
         elif pending:
             entry, epoch = pending
             if (
                 not self.saved_at <= now < self.saved_at + 60
                 or epoch != h.epoch
-                or h.lock.locked()
                 or not self.ready_to_apply()
                 or self.current_weekly(now) != entry
-                or (event and event != entry)
             ):
                 return
             t, value = self.saved_at, entry[1]
@@ -354,7 +387,7 @@ class Schedule:
         if not h.snapshot()["connected"] and now < t + 50:
             return
         expiry = datetime.fromtimestamp(t, UTC) + timedelta(seconds=60)
-        await h.command(
+        await h._command_locked(
             {
                 "requestId": key,
                 "expiresAt": expiry.isoformat(),
