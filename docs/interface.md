@@ -64,7 +64,12 @@ operating conditions and failure notification are tested on the intended host.
 
 Send Authorization with the Bearer token from the private configuration. GET
 /v1/heaters/{id}/history?limit=100 returns chronological events (up to 3600).
-Snapshots are retained for seven days. Command records persist. A missed
+The controller retains 30 days of telemetry snapshots per heater. Cleanup runs
+on the first event after startup and at most hourly thereafter. It removes
+only snapshots older than 30 days. Command and profile records persist.
+The history request limit is independent of retention. Allow storage for
+up to 2,592,000 snapshots per heater at one sample per second.
+A missed
 schedule has status missed and a null attemptedAt. Startup audits up to seven
 days of elapsed eligible changes under the latest active profile. No external
 alarm delivery is guaranteed. A verified start can indicate starting and a
