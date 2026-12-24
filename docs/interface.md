@@ -75,6 +75,14 @@ days of elapsed eligible changes under the latest active profile. No external
 alarm delivery is guaranteed. A verified start can indicate starting and a
 verified stop can indicate cooling. Neither proves the transition finished.
 
+On save the controller trims the zone and matches installed IANA names
+case-insensitively. For example, `america/vancouver` saves as
+`America/Vancouver`. Use the regional name for local weekly schedules.
+Whole-hour UTC offsets such as `UTC-7` also work when a corresponding
+fixed zone exists. This one saves as `Etc/GMT+7` (seven hours behind UTC
+year-round). Invalid zones are rejected. Weekly times and windows keep
+their clock values. One-time changes retain their absolute timestamps.
+
 Example full profile for a new simulator, using Monday 0 through Sunday 6.
 
 ```json

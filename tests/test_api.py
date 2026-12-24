@@ -180,11 +180,11 @@ class API(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.h.command(cmd()))["status"], "unknown")
 
     async def test_scheduler(self):
-        from datetime import timezone
+        from unittest.mock import patch
 
         path = "/v1/heaters/demo/profile"
         p = await (await self.client.get(path, headers=self.auth)).json()
-        start = datetime.now(timezone.utc) + timedelta(seconds=0.1)
+        start = datetime.now(timezone.utc) + timedelta(seconds=1)
         p.update(
             enabled=True,
             entries=[
@@ -192,11 +192,23 @@ class API(unittest.IsolatedAsyncioTestCase):
                 for i, v in [(0, 15), (1, 20)]
             ],
         )
-        self.assertEqual(
-            (await self.client.put(path, json=p, headers=self.auth)).status, 200
-        )
-        self.assertEqual(
-            (await self.client.put(path, json=p, headers=self.auth)).status, 409
-        )
-        await asyncio.sleep(2)
+        # Advance only the scheduler clock. The real background worker must
+        # process each change before we allow the next one to become due.
+        with (
+            patch("diesel_heater_controller.schedule.time") as clock,
+            patch("diesel_heater_controller.schedule.available_timezones") as scan,
+        ):
+            clock.time.return_value = start.timestamp() - 1
+            self.assertEqual(
+                (await self.client.put(path, json=p, headers=self.auth)).status, 200
+            )
+            self.assertEqual(
+                (await self.client.put(path, json=p, headers=self.auth)).status, 409
+            )
+            scan.assert_not_called()
+            for i, target in enumerate((15, 20)):
+                clock.time.return_value = start.timestamp() + i
+                async with asyncio.timeout(5):
+                    while self.h.data.get("targetC") != target:
+                        await asyncio.sleep(0.01)
         self.assertEqual(self.h.driver.writes, [("setTargetC", 15), ("setTargetC", 20)])

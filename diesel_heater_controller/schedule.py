@@ -6,9 +6,13 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from .core import Conflict, encode, instant
+
+# Build once when the scheduler loads, before accepting profile requests.
+# Enumerating zone files during a save can delay it past the first change.
+ZONE_NAMES = {key.lower(): key for key in available_timezones()}
 
 
 def minute(text):
@@ -17,6 +21,25 @@ def minute(text):
     ):
         raise ValueError("Expected HH:MM")
     return int(text[:2]) * 60 + int(text[3:])
+
+
+def schedule_zone(value):
+    if not isinstance(value, str):
+        raise ValueError("Expected a time zone")
+    name = value.strip()
+    offset = re.fullmatch(r"UTC([+-])([0-9]{1,2})(?::00)?", name, re.IGNORECASE)
+    if offset:
+        # The IANA Etc/GMT names have the opposite sign from UTC offsets.
+        sign = "+" if offset[1] == "-" else "-"
+        hours = int(offset[2])
+        name = f"Etc/GMT{sign}{hours}" if hours else "UTC"
+    key = ZONE_NAMES.get(name.lower())
+    if key is None:
+        raise ValueError("Unknown zone")
+    try:
+        return ZoneInfo(key).key
+    except ZoneInfoNotFoundError as e:
+        raise ValueError("Unknown zone") from e
 
 
 def check_profile(p):
@@ -31,10 +54,7 @@ def check_profile(p):
         raise ValueError("Profile fields")
     if type(p["enabled"]) is not bool or type(p["revision"]) is not int:
         raise ValueError("Invalid profile")
-    try:
-        ZoneInfo(p["zone"])
-    except ZoneInfoNotFoundError as e:
-        raise ValueError("Unknown zone") from e
+    zone = schedule_zone(p["zone"])
     if p["overrideUntil"] is not None:
         instant(p["overrideUntil"])
     if not all(
@@ -81,6 +101,7 @@ def check_profile(p):
         "start" not in row for row in p["windows"]
     ):
         raise ValueError("Wrong list")
+    return zone
 
 
 def inside(profile, dt):
@@ -207,7 +228,7 @@ class Schedule:
         self.checked = end
 
     def save(self, p):
-        check_profile(p)
+        zone = check_profile(p)
         if p["revision"] != self.profile["revision"]:
             raise Conflict("Stale revision")
         if (
@@ -216,7 +237,7 @@ class Schedule:
             and self.h.binding.get("allowSchedule") is not True
         ):
             raise ValueError("Hardware scheduling disabled")
-        new = dict(p, revision=p["revision"] + 1)
+        new = dict(p, zone=zone, revision=p["revision"] + 1)
         self.db.execute(
             "INSERT OR REPLACE INTO profiles VALUES (?,?)", (self.h.id, encode(new))
         )
