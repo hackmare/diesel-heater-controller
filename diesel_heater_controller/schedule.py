@@ -6,10 +6,13 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from functools import cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from .core import Conflict, encode, instant
+
+# Build once when the scheduler loads, before accepting profile requests.
+# Enumerating zone files during a save can delay it past the first change.
+ZONE_NAMES = {key.lower(): key for key in available_timezones()}
 
 
 def minute(text):
@@ -18,11 +21,6 @@ def minute(text):
     ):
         raise ValueError("Expected HH:MM")
     return int(text[:2]) * 60 + int(text[3:])
-
-
-@cache
-def zone_names():
-    return {key.lower(): key for key in available_timezones()}
 
 
 def schedule_zone(value):
@@ -35,7 +33,7 @@ def schedule_zone(value):
         sign = "+" if offset[1] == "-" else "-"
         hours = int(offset[2])
         name = f"Etc/GMT{sign}{hours}" if hours else "UTC"
-    key = zone_names().get(name.lower())
+    key = ZONE_NAMES.get(name.lower())
     if key is None:
         raise ValueError("Unknown zone")
     try:
