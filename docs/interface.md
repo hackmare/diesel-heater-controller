@@ -81,7 +81,7 @@ as manual when no command is in progress. The controller cannot date panel
 changes made while disconnected.
 
 The latest setting wins per heater. A manual adjustment at 14:51 to 21°C
-holds until the next change at midnight or another profile save. Even if
+holds until the next change at midnight or an edit to the active setting. Even if
 an earlier change is still within its 60-second submission window, it cannot
 overwrite that adjustment after a restart or reconnect. Rejected commands
 do not take priority. The controller does not continuously enforce the target.
@@ -129,13 +129,64 @@ Example full profile for a new simulator, using Monday 0 through Sunday 6.
 
 Use the latest revision from GET when replacing a profile. A one-time entry
 uses at (ISO timestamp with offset) and targetC. When submission
-windows overlap, the later time wins. A one-time entry wins an exact tie.
+windows overlap, the later effective change wins. For the same time the newer row wins.
 Weekly times skip nonexistent minutes and use the first occurrence of repeated
 minutes. Each due change has a 60-second submission window. A manual change
 does not cancel future entries. Use overrideUntil with an offset to pause.
 A window such as `{"days":[0],"start":"22:00","end":"05:00"}` permits
 scheduled target changes until Tuesday 05:00 exclusive. Overlaps are rejected.
 Windows never turn a heater off. There is no factory timer programming.
+
+## Timed settings and scheduled power
+
+A temperature row can have an exclusive end. For example, these entries
+set 25°C on weekdays from 07:00 to 11:00 and override that setting once
+for three hours. Each dated timestamp must include its offset.
+
+```json
+[
+  {"days":[0,1,2,3,4],"time":"07:00","end":"11:00","targetC":25},
+  {"at":"2027-01-07T08:00:00-07:00","until":"2027-01-07T11:00:00-07:00","targetC":10}
+]
+```
+
+An earlier end clock crosses midnight. A change without an end forms the
+baseline until the next such change. The controller compares that baseline
+with active periods. The newest applicable edit wins. Unchanged rows keep
+their original relative order. New and edited rows follow them in submission
+order, newest last. An unrelated future edit leaves the current manual
+setting alone. A manual change holds to the next effective transition.
+Disable scheduling for a longer hold.
+
+If no underlying setting applies at expiry, the controller restores the
+target observed before the first overlapping period. It stores this value
+per heater across restarts. Periods and fallback restoration require a
+connected, running, fault-free thermostat. A missed deadline, pause or
+excluded window can prevent restoration. Check the reported target.
+
+Power rows use an explicit action. These independent examples show weekly,
+single and recurring commands.
+
+```json
+[
+  {"days":[0,1,2,3,4],"time":"07:00","action":"start"},
+  {"at":"2027-01-07T11:00:00-07:00","action":"stop"},
+  {"at":"2027-01-08T11:00:00-07:00","action":"stop","every":2,"unit":"weeks","through":"2027-05-31T23:59:00-07:00"}
+]
+```
+
+Repeat every 1–999999 minutes, hours, days, weeks or months. Minutes and
+hours measure elapsed time. Calendar units follow the profile zone and
+skip nonexistent dates or times. The first date anchors the recurrence.
+Optional `through` includes that instant and limits only that row. Add an
+explicit stop for each run. Windows and pauses apply to both actions.
+A simultaneous stop takes precedence over a start and target change.
+Starts missed before startup or reconnection are never queued. A stop
+can fail during a disconnect. A heater may continue running independently.
+
+Physical operation requires scheduling permission plus the applicable
+connector operation. Check command results and device readback. Do not
+depend on these software timers for guaranteed shutdown.
 
 ## Attended HH10 run
 
