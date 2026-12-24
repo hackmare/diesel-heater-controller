@@ -297,3 +297,19 @@ observation arrives. A null issue alone cannot establish readiness. Always
 check `connected`. The service logs the retry delay and the first successful
 observation after an outage. The watchdog does not issue heater commands,
 restart Bluetooth or change scheduling permissions.
+
+### Health reporting
+
+Live snapshots carry a per-heater `health` summary. Event streams and history
+also carry `health` transitions. Authenticated `GET /v1/heaters/{id}/health`
+returns the latest 100 health records, newest first, including sequence, UTC
+time (`at`), event code and counters. Health events expire after 30 days.
+The current summary survives pruning and controller restarts in the same database.
+
+The first controller start establishes a baseline. Subsequent starts for that
+heater increment `controllerRestarts`. A fresh reading after failed attempts
+increments `reconnections`. The latest issue and its time remain after recovery.
+For supported connectors a shared read-only probe checks the Bluetooth service
+roughly every 15 seconds. A changed service invocation increments
+`bluetoothRestarts` once, even if multiple restarts occurred between probes.
+Times describe detection. A service restart does not prove why a link failed.

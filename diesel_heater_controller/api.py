@@ -1,9 +1,11 @@
 import asyncio
 import hmac
+import json
 
 from aiohttp import WSMsgType, web
 
 from .core import Conflict, encode
+from .health import watch_service
 
 
 def application(heaters, store, token):
@@ -36,6 +38,15 @@ def application(heaters, store, token):
 
     async def detail(req):
         return web.json_response(device(req).snapshot())
+
+    async def health(req):
+        rows = store.db.execute(
+            "SELECT seq,body FROM events WHERE heater=? AND kind='health' ORDER BY seq DESC LIMIT 100",
+            (device(req).id,),
+        )
+        return web.json_response(
+            [dict(json.loads(body), sequence=seq) for seq, body in rows]
+        )
 
     async def history(req):
         return web.json_response(
@@ -98,7 +109,17 @@ def application(heaters, store, token):
         return ws
 
     async def workers(app):
+        probes = {}
+        for h in heaters.values():
+            h.health.startup()
+            probe = getattr(h.driver, "service_status", None)
+            if probe is not None:
+                probes.setdefault(probe, []).append(h)
         tasks = [asyncio.create_task(h.run()) for h in heaters.values()]
+        tasks.extend(
+            asyncio.create_task(watch_service(probe, targets))
+            for probe, targets in probes.items()
+        )
         tasks.extend(asyncio.create_task(h.schedule.run()) for h in heaters.values())
         tasks.extend(asyncio.create_task(h.maintenance.run()) for h in heaters.values())
         yield
@@ -113,6 +134,7 @@ def application(heaters, store, token):
             web.get("/v1/heaters", index),
             web.get("/v1/heaters/{id}", detail),
             web.get("/v1/heaters/{id}/history", history),
+            web.get("/v1/heaters/{id}/health", health),
             web.post("/v1/heaters/{id}/commands", post),
             web.put("/v1/heaters/{id}/maintenance", maintenance),
             web.get("/v1/commands/{key}", lookup),

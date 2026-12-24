@@ -78,6 +78,11 @@ class ProcessTest(unittest.TestCase):
             server = start()
             wait_for(20)
             self.assertEqual(call("second")["targetC"], 18)
+            self.assertEqual(call("demo")["health"]["controllerRestarts"], 1)
+            self.assertEqual(
+                [e["event"] for e in call("demo/health")],
+                ["controller_restart", "controller_start"],
+            )
             log = [e["data"] for e in call("demo/history") if e["type"] == "command"]
             self.assertEqual(
                 [(e["status"], e["value"]) for e in log],

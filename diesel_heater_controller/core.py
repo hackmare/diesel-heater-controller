@@ -38,6 +38,7 @@ class Store:
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, heater TEXT, kind TEXT, at REAL, body TEXT);
+        CREATE INDEX IF NOT EXISTS health_timeline ON events(heater,seq) WHERE kind='health';
         CREATE INDEX IF NOT EXISTS timeline ON events(heater,seq);
         CREATE TABLE IF NOT EXISTS maintenance(
             heater TEXT PRIMARY KEY, seconds REAL NOT NULL DEFAULT 0,
@@ -54,11 +55,15 @@ class Store:
             r = json.loads(result)
             self.complete(r, "unknown", "service restarted before confirmation")
 
-    def emit(self, heater, kind, body):
+    def emit(self, heater, kind, body, *, live=None):
         now = time.time()
         if now >= self.next_cleanup:
             self.db.execute(
                 "DELETE FROM events WHERE kind='snapshot' AND at<?",
+                (now - SNAPSHOT_RETENTION_SECONDS,),
+            )
+            self.db.execute(
+                "DELETE FROM events WHERE kind='health' AND at<?",
                 (now - SNAPSHOT_RETENTION_SECONDS,),
             )
             self.next_cleanup = now + 3600
@@ -66,7 +71,12 @@ class Store:
             "INSERT INTO events(heater,kind,at,body) VALUES (?,?,?,?)",
             (heater, kind, now, encode(body)),
         ).lastrowid
-        event = {"sequence": seq, "heaterId": heater, "type": kind, "data": body}
+        event = {
+            "sequence": seq,
+            "heaterId": heater,
+            "type": kind,
+            "data": body if live is None else live,
+        }
         for q in tuple(self.listeners):
             if q.full():
                 self.listeners.discard(q)
@@ -163,6 +173,7 @@ class Heater:
     def __init__(self, name, connector: Connector, binding, store):
         validate_heater_id(name)
         self.id, self.driver, self.binding, self.store = name, connector, binding, store
+        from .health import Health
         from .maintenance import Maintenance
         from .schedule import Schedule
 
@@ -170,6 +181,7 @@ class Heater:
             "INSERT OR IGNORE INTO maintenance(heater,tracked) VALUES (?,?)",
             (name, utc()),
         )
+        self.health = Health(store, name)
         self.schedule = Schedule(self)
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
@@ -192,6 +204,7 @@ class Heater:
         return dict(
             self.data,
             heaterId=self.id,
+            health=self.health.data,
             linkIssue=self.link_issue,
             consecutiveFailures=self.link_failures,
             maintenance=self.maintenance.snapshot(),
@@ -217,6 +230,7 @@ class Heater:
                     self.link_failures,
                     self.link_issue,
                 )
+                self.health.recovered()
                 self.link_issue = None
                 self.link_failures = 0
             if self.last is None or now - self.last >= 7:
@@ -237,7 +251,14 @@ class Heater:
             self.last = now
         self.revision += 1
         self.changed.set()
-        self.store.emit(self.id, "snapshot", self.snapshot())
+        report = self.snapshot()
+        # Health transitions are stored separately, not repeated at every sample.
+        self.store.emit(
+            self.id,
+            "snapshot",
+            {k: v for k, v in report.items() if k != "health"},
+            live=report,
+        )
 
     async def run(self):
         delay = 1
@@ -252,18 +273,10 @@ class Heater:
                     self.publish(item)
                     delay = 1
             except Exception as exc:  # noqa: BLE001 - isolate each heater task
-                # Only expose fixed codes. Exception text can include private bindings.
-                code = getattr(exc, "health_code", None)
-                if code not in (
-                    "discovery_start_timeout",
-                    "discovery_start_failed",
-                    "discovery_stop_timeout",
-                    "discovery_stop_failed",
-                    "device_not_seen",
-                ):
-                    code = phase + (
-                        "_timeout" if isinstance(exc, TimeoutError) else "_failed"
-                    )
+                from .health import reason
+
+                code = reason(exc, phase)
+                self.health.problem(code)
                 self.link_issue = code
                 self.link_failures += 1
                 logging.getLogger(__name__).warning(
@@ -279,6 +292,7 @@ class Heater:
                 try:
                     await asyncio.wait_for(self.driver.disconnect(), 5)
                 except Exception:  # noqa: BLE001 - isolate transport failures
+                    self.health.problem("disconnect_failed")
                     logging.getLogger(__name__).warning("%s disconnect failed", self.id)
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
@@ -348,5 +362,8 @@ class Heater:
                         return end("verified", "device readback")
                     self.changed.clear()
                     await self.changed.wait()
-        except Exception:  # noqa: BLE001 - isolate transport failures
+        except Exception as exc:  # noqa: BLE001 - isolate transport failures
+            from .health import reason
+
+            self.health.problem(reason(exc, "command"))
             return end("unknown", "no confirmed readback")
