@@ -22,6 +22,9 @@ class Maintenance:
             ).fetchone()[0]
             or '{"phase":"idle"}'
         )
+        self.settings = self.cycle.pop(
+            "settings", {"durationMinutes": 20, "intervalHours": 100}
+        )
         if self.cycle["phase"] in ("starting", "running", "restoring"):
             # Never replay a power command after process restart.
             self.transition("check")
@@ -52,12 +55,15 @@ class Maintenance:
             "lastCleanedAt": cleaned,
             "revision": rev,
             **self.cycle,
+            **self.settings,
+            "reminderDue": seconds >= self.settings["intervalHours"] * 3600,
             "remainingSeconds": max(0, round(self.deadline - time.monotonic()))
             if self.deadline is not None
             else None,
         }
 
-    def transition(self, phase, *, reset=False):
+    def transition(self, phase, *, reset=False, settings=None):
+        settings = self.settings if settings is None else settings
         next_cycle = (
             {"phase": phase} if phase == "idle" else {**self.cycle, "phase": phase}
         )
@@ -68,8 +74,14 @@ class Maintenance:
             """UPDATE maintenance SET cycle=?, revision=revision+1,
             seconds=CASE WHEN ? IS NULL THEN seconds ELSE 0 END,
             cleaned=COALESCE(?,cleaned) WHERE heater=?""",
-            (encode(next_cycle), cleaned, cleaned, self.h.id),
+            (
+                encode(dict(next_cycle, settings=settings)),
+                cleaned,
+                cleaned,
+                self.h.id,
+            ),
         )
+        self.settings = settings
         self.cycle = next_cycle
         if reset:
             self.last = None
@@ -86,7 +98,32 @@ class Maintenance:
         )
         return result["status"] == "verified"
 
+    def configure(self, request):
+        if set(request) != {"action", "revision", "durationMinutes", "intervalHours"}:
+            raise ValueError("Invalid settings fields")
+        duration, interval = request["durationMinutes"], request["intervalHours"]
+        if (
+            type(duration) is not int
+            or not 1 <= duration <= 20
+            or type(interval) is not int
+            or not 1 <= interval <= 2147483647
+            or type(request["revision"]) is not int
+        ):
+            raise ValueError("Invalid maintenance settings")
+        if (
+            self.h.lock.locked()
+            or self.cycle["phase"] != "idle"
+            or request["revision"] != self.snapshot()["revision"]
+        ):
+            raise Conflict("Cycle changed")
+        self.transition(
+            "idle", settings={"durationMinutes": duration, "intervalHours": interval}
+        )
+        return self.snapshot()
+
     async def action(self, request):
+        if isinstance(request, dict) and request.get("action") == "configure":
+            return self.configure(request)
         if (
             not isinstance(request, dict)
             or request.get("onSite") is not True

@@ -105,7 +105,16 @@ time without observations. SQLite retains the total per heater ID independently
 of history pruning. Keep IDs unique and stable. Before the first recorded
 cleaning the total starts at `trackingSince` and `lastCleanedAt` is null.
 
-An authenticated PUT to `/v1/heaters/{id}/maintenance` accepts an object with
+An authenticated PUT with action `configure` to `/v1/heaters/{id}/maintenance`
+takes the current `revision`, `durationMinutes` (1–20) and `intervalHours`
+(positive whole hours up to 2147483647). Settings can only change while idle.
+They persist per heater with defaults of 20 minutes and 100 hours. The duration
+is a dashboard preference. Each supervised start still specifies its duration.
+Snapshots expose both settings and `reminderDue`, true once the observed runtime
+reaches the interval. Changing settings preserves the hours. Neither saving
+settings nor reaching the interval starts a run.
+
+For cycle operations, an authenticated PUT to `/v1/heaters/{id}/maintenance` accepts an object with
 `action`, current maintenance `revision` and explicit `onSite: true`. Only
 `begin` takes three additional fields, `previousGear` matching the current
 gear (1–9), `observedAt` copied from a snapshot less than 12 seconds old,
