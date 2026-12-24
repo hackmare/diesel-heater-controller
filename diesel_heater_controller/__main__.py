@@ -11,7 +11,19 @@ from aiohttp import web
 
 from .api import application
 from .connector import Simulator
-from .core import Heater, Store
+from .core import Heater, Store, validate_heater_id
+
+
+def unique_object(pairs):
+    # Ordinary JSON parsing silently keeps the last identically named heater.
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(
+                "Duplicate configuration key. Use unique heater IDs and fields."
+            )
+        result[key] = value
+    return result
 
 
 def build(config):
@@ -41,7 +53,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["init", "serve"])
     parser.add_argument("config", type=Path)
+    parser.add_argument(
+        "--heater",
+        action="append",
+        type=validate_heater_id,
+        metavar="ID",
+        help="Create a simulator with this ID during init. Repeat per heater.",
+    )
     args = parser.parse_args()
+    if args.heater and args.action != "init":
+        parser.error("--heater applies only to init")
+    names = args.heater or ["demo"]
+    if len(set(names)) != len(names):
+        parser.error("Duplicate heater ID")
     path = args.config.resolve()
     if args.action == "init":
         with path.open("x") as f:
@@ -50,7 +74,7 @@ def main():
                     "token": secrets.token_urlsafe(32),
                     "database": str(path.with_suffix(".sqlite")),
                     "port": 8765,
-                    "heaters": {"demo": {"connector": "simulator"}},
+                    "heaters": {name: {"connector": "simulator"} for name in names},
                 },
                 f,
                 indent=2,
@@ -58,7 +82,10 @@ def main():
         return
     if stat.S_IMODE(path.stat().st_mode) & 0o077:
         parser.error("Config must be private (chmod 600)")
-    config = json.loads(path.read_text())
+    try:
+        config = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    except ValueError as exc:
+        parser.error(str(exc))
     with open(config["database"] + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         web.run_app(

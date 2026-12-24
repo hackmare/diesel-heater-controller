@@ -145,10 +145,15 @@ def validate(s, op, v):
             return "outside supported range"
 
 
+def validate_heater_id(name):
+    if not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9_]{0,47}", name):
+        raise ValueError("Invalid heater ID")
+    return name
+
+
 class Heater:
     def __init__(self, name, connector: Connector, binding, store):
-        if not re.fullmatch("[a-z][a-z0-9_]{0,47}", name):
-            raise ValueError("Invalid heater ID")
+        validate_heater_id(name)
         self.id, self.driver, self.binding, self.store = name, connector, binding, store
         from .schedule import Schedule
 

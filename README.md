@@ -27,3 +27,10 @@ The draft targets API v1. Packages will use independent semantic versions. No re
 ## License
 
 [MIT](LICENSE)
+
+## Multiple heaters
+
+Repeat `--heater ID` on `heaterctl init` to create any number of independent simulators.
+For real devices, add one binding per ID in the private controller configuration.
+See [multiple heater setup](docs/operations.md#configure-multiple-heaters) for examples,
+restart behaviour and the practical limits of simultaneous radio connections.

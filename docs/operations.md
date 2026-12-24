@@ -43,3 +43,50 @@ These are examples for review. Building packages does not install a running serv
 4. Check multi-device isolation on the intended radio, test authenticated Signal K access and missed-command notification, then conduct monitored 24-hour and 72-hour trials. Hardware scheduling remains disabled by default. Require operator acceptance before relying on unattended operation.
 
 For rollback, disable scheduled changes and verify the physical state locally. Stop the service and preserve its private configuration and database together before reverting software. Never infer heater shutdown from service shutdown.
+
+## Configure multiple heaters
+
+The private JSON configuration contains one `heaters` object. Give each heater
+a unique, permanent logical ID. Use a lowercase letter followed by up to 47
+lowercase letters, digits or underscores. There is no configured heater count
+limit. Each ID has independent commands, history and a revisioned schedule.
+The API token applies to the entire installation.
+
+For a new test installation, repeat `--heater` once per simulator. Omitting
+the option still creates just `demo`. Use a new file in a private directory.
+
+```sh
+heaterctl init "$HOME/heater-sandbox/zones.json" --heater cabin --heater aft --heater workshop
+```
+
+For physical devices, use a separate private configuration and database.
+Change the `heaters` object while the controller is stopped. The following
+fragment shows two read-only bindings. Replace each placeholder locally
+with a verified identifier and owner-only PIN file. Add more entries in
+the same form. Never use the same Bluetooth device for multiple IDs.
+
+```json
+{
+  "heaters": {
+    "cabin": {
+      "connector": "hcalory_ble",
+      "binding": {"address":"LOCAL_A","pinFile":"/private/path/a","allow":[],"allowSchedule":false}
+    },
+    "aft": {
+      "connector": "hcalory_ble",
+      "binding": {"address":"LOCAL_B","pinFile":"/private/path/b","allow":[],"allowSchedule":false}
+    }
+  }
+}
+```
+
+Keep the generated token, database and port settings. Duplicate JSON keys
+and duplicate device bindings are rejected. Restart the controller to load
+the new list and verify each ID and reading before enabling any control.
+Plan the restart outside scheduled changes. The service cannot issue commands
+while stopped. Removing a heater leaves its history and schedule in the
+database. Reusing its ID could reactivate the saved schedule.
+
+Each physical heater consumes a Bluetooth connection. Test simultaneous
+connections, reconnection and storage consumption on the intended host.
+Radio capacity, CPU, memory and disk limit the practical installation size.

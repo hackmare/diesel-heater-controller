@@ -65,7 +65,8 @@ def application(heaters, store, token):
     async def events(req):
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(req)
-        q = asyncio.Queue(maxsize=128)
+        # Leave room for simultaneous updates across the whole installation.
+        q = asyncio.Queue(maxsize=max(128, 4 * len(heaters)))
         store.listeners.add(q)
 
         async def send():
