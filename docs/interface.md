@@ -60,6 +60,54 @@ manual changes, daylight saving transitions and conflicts with rest windows.
 Keep autonomous writes disabled until timer precedence, override rules, safe
 operating conditions and failure notification are tested on the intended host.
 
+## Named profiles
+
+Each heater selects exactly one saved profile. Existing installations expose
+their current schedule as **Default**. GET and PUT on `/v1/heaters/{id}/profile`
+continue to operate on the active schedule. Snapshots include `activeProfile`
+and `profilesRevision`.
+
+GET `/v1/heaters/{id}/profiles` returns `revision`, `active` and an `items` array.
+Each item has a unique `name`, a complete `profile` and a `calendar` of
+activation times. PUT to that route with the current library revision.
+An edit based on a stale revision returns HTTP 409. For example, creating
+an inactive profile on a new installation could use this request.
+
+```json
+{
+  "revision": 0,
+  "action": "create",
+  "name": "Working",
+  "calendar": [{"days":[0,1,2,3,4],"time":"07:00"}],
+  "profile": {
+    "revision":0, "zone":"America/Vancouver", "enabled":true,
+    "entries":[{"days":[0,1,2,3,4,5,6],"time":"07:00","targetC":20}],
+    "windows":[], "overrideUntil":null
+  }
+}
+```
+
+Use `save` with the same fields to edit. For `activate` or `delete`, send
+only `revision`, `action` and `name`. Select another profile before deleting
+the active one. Names are unique ignoring case, up to 80 printable characters.
+
+Calendar rows take `days` and `time`, or `at` with an optional repetition
+using `every`, `unit` and optional `through` as for power commands. The
+profile zone governs calendar times. Each activation replaces the previous
+selection before processing heating events at the same instant. Returning
+requires a fresh activation. A disabled heating schedule can still be selected
+and its calendar remains independent of heating windows and pauses.
+
+When activation times coincide, the most recently added or edited activation
+wins. Editing unrelated temperatures preserves calendar priority. After an
+outage the controller selects the most recently due profile without replaying
+prior power commands from the newly selected profile.
+
+**Switching profiles cancels future commands from the displaced schedule,
+including stops.** A switch can apply the new current target to a running
+thermostat. It does not itself issue a start or stop. Review the incoming
+profile's power commands and check physical state after switching.
+
 ## Current weekly target
 
 The snapshot field `weeklyTarget` carries the weekly entry's `effectiveAt`

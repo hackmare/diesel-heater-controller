@@ -301,6 +301,10 @@ class Schedule:
         ).fetchone()
         self.power_manual = row[0] if row else None
 
+        from .profiles import Profiles
+
+        self.profiles = Profiles(self)
+
     def note_manual(self, operation="setTargetC"):
         if not self.profile["enabled"]:
             return
@@ -379,7 +383,7 @@ class Schedule:
                 )
         self.checked = end
 
-    def save(self, p):
+    def save(self, p, *, switch=False, activation=None):
         zone = check_profile(p)
         if p["revision"] != self.profile["revision"]:
             raise Conflict("Stale revision")
@@ -394,24 +398,29 @@ class Schedule:
         # Editing a row replaces it. A resubmitted unchanged row retains its age.
         entries = [e for e in old["entries"] if e in p["entries"]]
         entries.extend(e for e in p["entries"] if e not in old["entries"])
-        new = dict(p, entries=entries, zone=zone, revision=p["revision"] + 1)
+        new = dict(
+            p,
+            entries=p["entries"] if switch else entries,
+            zone=zone,
+            revision=p["revision"] + 1,
+        )
         now = time.time()
         before = winner(old, now) if permitted(old, now) else None
         current = winner(new, now) if permitted(new, now) else None
         self.db.execute(
             "INSERT OR REPLACE INTO profiles VALUES (?,?)", (self.h.id, encode(new))
         )
-        if not current or not any(k in current[2] for k in ("end", "until")):
+        if switch or not current or not any(k in current[2] for k in ("end", "until")):
             self.clear_restore()
         self.profile = json.loads(encode(new))
         self.manual_at = None
-        self.checked = self.saved_at = now
+        self.checked = self.saved_at = activation if activation is not None else now
         self.pending_save = None
         if (
             current
-            and current[0] < now
+            and current[0] < self.saved_at
             and self.ready_to_apply()
-            and (not before or before[2] != current[2])
+            and (switch or not before or before[2] != current[2])
             and ("days" in current[2] or "until" in current[2])
         ):
             self.pending_save = (current, self.h.epoch)
@@ -434,6 +443,7 @@ class Schedule:
         if self.h.lock.locked():
             return
         async with self.h.lock:
+            self.profiles.tick(now)
             await self._tick_locked(now)
 
     async def _tick_locked(self, now):
