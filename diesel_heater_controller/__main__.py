@@ -1,6 +1,7 @@
 import argparse
 import fcntl
 import json
+import logging
 import os
 import secrets
 import stat
@@ -49,6 +50,8 @@ def build(config):
 
 
 def main():
+    logging.basicConfig()
+    logging.getLogger("diesel_heater_controller.core").setLevel(logging.INFO)
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["init", "serve"])

@@ -281,3 +281,19 @@ check. Inspect the heater immediately and lower power locally if needed.
 Use `dismiss` after checking the panel to clear check or finished without
 resetting hours. A conflict or uncertain response requires inspection before
 any further action. No high-power commands are replayed.
+
+## Connection watchdog
+
+Each snapshot includes the nullable string `linkIssue` and integer
+`consecutiveFailures`. Connectors can report a fixed `health_code` on
+connection exceptions. The controller accepts `discovery_start_timeout`,
+`discovery_stop_timeout`, `discovery_start_failed`, `discovery_stop_failed`
+and `device_not_seen`. Other failures report `connect_failed`,
+`connect_timeout`, `telemetry_failed` or `telemetry_timeout`. Older connectors
+continue to work with these generic codes.
+
+The counter is local to each heater and process. It resets when a fresh
+observation arrives. A null issue alone cannot establish readiness. Always
+check `connected`. The service logs the retry delay and the first successful
+observation after an outage. The watchdog does not issue heater commands,
+restart Bluetooth or change scheduling permissions.

@@ -176,6 +176,8 @@ class Heater:
         self.epoch = 0
         self.last = None
         self.link_since = None
+        self.link_issue = None
+        self.link_failures = 0
 
         self.maintenance = Maintenance(self)
         self.revision = 0
@@ -190,6 +192,8 @@ class Heater:
         return dict(
             self.data,
             heaterId=self.id,
+            linkIssue=self.link_issue,
+            consecutiveFailures=self.link_failures,
             maintenance=self.maintenance.snapshot(),
             weeklyTarget=self.schedule.weekly_snapshot(),
             activeProfile=self.schedule.profiles.active,
@@ -206,6 +210,15 @@ class Heater:
             self.epoch += 1
             self.last = None
         else:
+            if self.link_failures:
+                logging.getLogger(__name__).info(
+                    "%s telemetry restored after %d failed attempts (last issue %s)",
+                    self.id,
+                    self.link_failures,
+                    self.link_issue,
+                )
+                self.link_issue = None
+                self.link_failures = 0
             if self.last is None or now - self.last >= 7:
                 self.link_since = time.time()
             # A changed setpoint on a continuous live link can come from the
@@ -229,16 +242,37 @@ class Heater:
     async def run(self):
         delay = 1
         while True:
+            phase = "connect"
             try:
                 await asyncio.wait_for(self.driver.connect(self.binding), 30)
+                phase = "telemetry"
                 stream = self.driver.observe()
                 while True:
                     item = await asyncio.wait_for(anext(stream), 7)
                     self.publish(item)
                     delay = 1
             except Exception as exc:  # noqa: BLE001 - isolate each heater task
+                # Only expose fixed codes. Exception text can include private bindings.
+                code = getattr(exc, "health_code", None)
+                if code not in (
+                    "discovery_start_timeout",
+                    "discovery_start_failed",
+                    "discovery_stop_timeout",
+                    "discovery_stop_failed",
+                    "device_not_seen",
+                ):
+                    code = phase + (
+                        "_timeout" if isinstance(exc, TimeoutError) else "_failed"
+                    )
+                self.link_issue = code
+                self.link_failures += 1
                 logging.getLogger(__name__).warning(
-                    "%s disconnected (%s)", self.id, type(exc).__name__
+                    "%s disconnected (%s, %s), failure %d, retry delay %ds",
+                    self.id,
+                    type(exc).__name__,
+                    code,
+                    self.link_failures,
+                    delay,
                 )
             finally:
                 self.publish(None)
