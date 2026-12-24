@@ -190,6 +190,7 @@ class Heater:
             self.data,
             heaterId=self.id,
             maintenance=self.maintenance.snapshot(),
+            weeklyTarget=self.schedule.weekly_snapshot(),
             apiVersion=1,
             capabilities=self.driver.capabilities(),
             connected=self.last is not None and time.monotonic() - self.last < 7,
@@ -202,6 +203,18 @@ class Heater:
             self.epoch += 1
             self.last = None
         else:
+            # A changed setpoint on a continuous live link can come from the
+            # physical panel. Exclude our own in-flight command readbacks.
+            if (
+                not self.lock.locked()
+                and self.last is not None
+                and now - self.last < 7
+                and self.data.get("mode") == report.get("mode") == "thermostat"
+                and self.data.get("targetC") is not None
+                and report.get("targetC") is not None
+                and self.data["targetC"] != report["targetC"]
+            ):
+                self.schedule.note_manual()
             self.data = dict(report, observedAt=utc())
             self.last = now
         self.revision += 1
@@ -276,6 +289,9 @@ class Heater:
         why = validate(s, op, v)
         if why:
             return end("rejected", why)
+        if not internal and op in ("setTargetC", "stop", "setMode"):
+            # An operator command after saving wins over a pending profile update.
+            self.schedule.note_manual()
         if matches(s, op, v):
             return end("verified", "already set")
         epoch, rev = self.epoch, self.revision

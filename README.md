@@ -5,6 +5,8 @@ Standalone diesel heater service for temperature profiles, schedules, telemetry 
 
 The development build includes a simulator, authenticated local API, SQLite command history and per-heater scheduling. Start with the [simulator and service guide](docs/operations.md). A scheduled setpoint may trigger factory Auto Start/Stop. Windows restrict scheduled changes only. Physical rest periods remain under factory control.
 
+**Saving an enabled weekly profile may immediately adjust a running thermostat.** See [current weekly target](docs/interface.md#current-weekly-target) for manual changes and safety checks.
+
 The controller runs independently of Signal K. Each connector has a separate session and command lock. A stale connection blocks commands. Review the [API and profile example](docs/interface.md).
 
 [Interface notes](docs/interface.md) · [Synthetic snapshot](docs/example.json)
