@@ -190,6 +190,7 @@ class Heater:
             self.data,
             heaterId=self.id,
             maintenance=self.maintenance.snapshot(),
+            weeklyTarget=self.schedule.weekly_snapshot(),
             apiVersion=1,
             capabilities=self.driver.capabilities(),
             connected=self.last is not None and time.monotonic() - self.last < 7,
@@ -276,6 +277,9 @@ class Heater:
         why = validate(s, op, v)
         if why:
             return end("rejected", why)
+        if not internal and op in ("setTargetC", "stop", "setMode"):
+            # An operator command after saving wins over a pending profile update.
+            self.schedule.pending_save = None
         if matches(s, op, v):
             return end("verified", "already set")
         epoch, rev = self.epoch, self.revision

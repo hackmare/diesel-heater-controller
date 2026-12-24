@@ -115,6 +115,33 @@ def inside(profile, dt):
     return False
 
 
+def latest_weekly(p, now):
+    """Find the last applicable weekly change in local calendar order."""
+    if not p["enabled"] or (p["overrideUntil"] and now < instant(p["overrideUntil"])):
+        return None
+    zone = ZoneInfo(p["zone"])
+    local = datetime.fromtimestamp(now, zone)
+    if not inside(p, local):
+        return None
+    # Include last week's same weekday when today's first entry is still ahead.
+    for offset in range(8):
+        day = local.date() - timedelta(days=offset)
+        latest = None
+        for entry in p["entries"]:
+            if day.weekday() not in entry.get("days", ()):
+                continue
+            wall = datetime.fromisoformat(f"{day}T{entry['time']}").replace(tzinfo=zone)
+            stamp = wall.timestamp()
+            # The first fold is the scheduled occurrence. Skip a nonexistent minute.
+            if stamp > now or datetime.fromtimestamp(stamp, zone) != wall:
+                continue
+            if inside(p, wall) and (latest is None or stamp > latest[0]):
+                latest = (stamp, entry["targetC"])
+        if latest:
+            return latest
+    return None
+
+
 def due(p, now):
     dt = datetime.fromtimestamp(now, ZoneInfo(p["zone"]))
     if not p["enabled"]:
@@ -172,6 +199,33 @@ class Schedule:
         ).fetchone()[0]
 
         self.checked = self.saved_at
+        self._weekly_key = None
+        self.pending_save = None
+
+    def current_weekly(self, now):
+        p = self.profile
+        if not p["enabled"] or (
+            p["overrideUntil"] and now < instant(p["overrideUntil"])
+        ):
+            return None
+        # Weekly times and window boundaries have minute precision. A pause
+        # can expire mid-minute, so evaluate it before using the cached result.
+        key = (p["revision"], int(now // 60))
+        if self._weekly_key != key:
+            self._weekly = latest_weekly(p, now)
+            self._weekly_key = key
+        return self._weekly
+
+    def weekly_snapshot(self):
+        entry = self.current_weekly(time.time())
+        if entry is None:
+            return None
+        stamp, target = entry
+        return {
+            "effectiveAt": datetime.fromtimestamp(stamp, UTC).isoformat(),
+            "targetC": target,
+            "revision": self.profile["revision"],
+        }
 
     def audit_gap(self, now):
         # Reconstruct elapsed windows without ever calling a driver. The
@@ -243,8 +297,25 @@ class Schedule:
         )
         self.profile = new
         self.checked = self.saved_at = time.time()
+        # A new profile is an explicit edit, not a replay of past commands.
+        # Only consider a live running thermostat at the time of the save.
+        self.pending_save = None
+        entry = self.current_weekly(self.saved_at)
+        if entry and entry[0] < self.saved_at and self.ready_to_apply():
+            self.pending_save = (entry, self.h.epoch)
         self.h.store.emit(self.h.id, "profile", new)
         return new
+
+    def ready_to_apply(self):
+        s = self.h.snapshot()
+        return (
+            s["connected"]
+            and s["state"] == "running"
+            and s.get("mode") == "thermostat"
+            and s.get("fault") is None
+            and s.get("targetC") is not None
+            and "setTargetC" in s["capabilities"]["operations"]
+        )
 
     async def tick(self, now):
         p = self.profile
@@ -259,12 +330,25 @@ class Schedule:
         if now - self.checked >= 61:
             self.audit_gap(now)
         event = due(p, now)
-        if not event:
+        pending, self.pending_save = self.pending_save, None
+        if event and event[0] >= self.saved_at:
+            t, value = event
+            key = f"sched_{h.id}_{int(t * 1000)}"
+        elif pending:
+            entry, epoch = pending
+            if (
+                not self.saved_at <= now < self.saved_at + 60
+                or epoch != h.epoch
+                or h.lock.locked()
+                or not self.ready_to_apply()
+                or self.current_weekly(now) != entry
+                or (event and event != entry)
+            ):
+                return
+            t, value = self.saved_at, entry[1]
+            key = f"sched_{h.id}_save_{p['revision']}_{int(t * 1000)}"
+        else:
             return
-        t, value = event
-        if t < self.saved_at:
-            return
-        key = f"sched_{h.id}_{int(t * 1000)}"
         if h.store.lookup(key):
             return
         if not h.snapshot()["connected"] and now < t + 50:
