@@ -52,6 +52,14 @@ def application(heaters, store, token):
                 return web.json_response(h.schedule.save(spec))
         return web.json_response(h.schedule.profile)
 
+    async def profiles(req):
+        h = device(req)
+        if req.method == "PUT":
+            cmd = await req.json()
+            async with h.lock:
+                return web.json_response(h.schedule.profiles.update(cmd))
+        return web.json_response(h.schedule.profiles.read())
+
     async def maintenance(req):
         h = device(req)
         return web.json_response(await h.maintenance.action(await req.json()))
@@ -109,6 +117,8 @@ def application(heaters, store, token):
             web.put("/v1/heaters/{id}/maintenance", maintenance),
             web.get("/v1/commands/{key}", lookup),
             web.get("/v1/events", events),
+            web.get("/v1/heaters/{id}/profiles", profiles),
+            web.put("/v1/heaters/{id}/profiles", profiles),
             web.get("/v1/heaters/{id}/profile", profile),
             web.put("/v1/heaters/{id}/profile", profile),
         ]

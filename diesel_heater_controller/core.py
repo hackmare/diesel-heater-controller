@@ -192,6 +192,8 @@ class Heater:
             heaterId=self.id,
             maintenance=self.maintenance.snapshot(),
             weeklyTarget=self.schedule.weekly_snapshot(),
+            activeProfile=self.schedule.profiles.active,
+            profilesRevision=self.schedule.profiles.revision,
             apiVersion=1,
             capabilities=self.driver.capabilities(),
             connected=self.last is not None and time.monotonic() - self.last < 7,

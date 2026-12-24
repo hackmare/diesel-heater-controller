@@ -212,3 +212,46 @@ class API(unittest.IsolatedAsyncioTestCase):
                     while self.h.data.get("targetC") != target:
                         await asyncio.sleep(0.01)
         self.assertEqual(self.h.driver.writes, [("setTargetC", 15), ("setTargetC", 20)])
+
+
+class ProfileLibraryAPI(unittest.IsolatedAsyncioTestCase):
+    async def test_profile_api(self):
+        store = Store(":memory:")
+        h = Heater("demo", Simulator(), {}, store)
+        token = "b" * 40
+        headers = {"Authorization": "Bearer " + token}
+        async with TestClient(
+            TestServer(application({"demo": h}, store, token))
+        ) as client:
+            path = "/v1/heaters/demo/profiles"
+            self.assertEqual((await client.get(path)).status, 401)
+            data = await (await client.get(path, headers=headers)).json()
+            self.assertEqual(data["active"], "Default")
+            cmd = {
+                "revision": data["revision"],
+                "action": "create",
+                "name": "Away",
+                "calendar": [{"days": [1, 2], "time": "07:00"}],
+                "profile": data["items"][0]["profile"],
+            }
+            self.assertEqual((await client.put(path, json=cmd)).status, 401)
+            saved = await (await client.put(path, headers=headers, json=cmd)).json()
+            self.assertEqual(len(saved["items"]), 2)
+            self.assertEqual(saved["active"], "Default")
+            self.assertEqual(
+                (await client.put(path, json=cmd, headers=headers)).status, 409
+            )
+            change = {
+                "revision": saved["revision"],
+                "action": "activate",
+                "name": "Away",
+            }
+            selected = await (
+                await client.put(path, json=change, headers=headers)
+            ).json()
+            self.assertEqual(selected["active"], "Away")
+            self.assertEqual(
+                (await (await client.get(path[:-1], headers=headers)).json()),
+                selected["items"][1]["profile"],
+            )
+            self.assertFalse(h.driver.writes)
