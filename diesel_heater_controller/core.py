@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 
 from .connector import Connector
 
+SNAPSHOT_RETENTION_SECONDS = 30 * 86400
+
 
 def utc():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
@@ -38,6 +40,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, heater TEXT, kind TEXT, at REAL, body TEXT);
         CREATE INDEX IF NOT EXISTS timeline ON events(heater,seq);
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, input TEXT, result TEXT);
+        CREATE INDEX IF NOT EXISTS snapshot_expiry ON events(at) WHERE kind='snapshot';
         """)
         self.next_cleanup = 0
         self.listeners = set()
@@ -48,15 +51,16 @@ class Store:
             self.complete(r, "unknown", "service restarted before confirmation")
 
     def emit(self, heater, kind, body):
-        if time.time() >= self.next_cleanup:
+        now = time.time()
+        if now >= self.next_cleanup:
             self.db.execute(
                 "DELETE FROM events WHERE kind='snapshot' AND at<?",
-                (time.time() - 7 * 86400,),
+                (now - SNAPSHOT_RETENTION_SECONDS,),
             )
-            self.next_cleanup = time.time() + 3600
+            self.next_cleanup = now + 3600
         seq = self.db.execute(
             "INSERT INTO events(heater,kind,at,body) VALUES (?,?,?,?)",
-            (heater, kind, time.time(), encode(body)),
+            (heater, kind, now, encode(body)),
         ).lastrowid
         event = {"sequence": seq, "heaterId": heater, "type": kind, "data": body}
         for q in tuple(self.listeners):
