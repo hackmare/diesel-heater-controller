@@ -34,3 +34,10 @@ Repeat `--heater ID` on `heaterctl init` to create any number of independent sim
 For real devices, add one binding per ID in the private controller configuration.
 See [multiple heater setup](docs/operations.md#configure-multiple-heaters) for examples,
 restart behaviour and the practical limits of simultaneous radio connections.
+
+### Manual HH10 and maintenance tracking
+
+**Do not run remotely.** Supervise at the physical controller. The Pi can
+lose its ability to restore the original gear. See [maintenance behavior and
+permissions](docs/interface.md#attended-hh10-run) before use. Runtime tracking
+starts with this controller version and excludes telemetry gaps.

@@ -52,6 +52,10 @@ def application(heaters, store, token):
                 return web.json_response(h.schedule.save(spec))
         return web.json_response(h.schedule.profile)
 
+    async def maintenance(req):
+        h = device(req)
+        return web.json_response(await h.maintenance.action(await req.json()))
+
     async def post(req):
         cmd = await req.json()
         return web.json_response(await device(req).command(cmd))
@@ -88,6 +92,7 @@ def application(heaters, store, token):
     async def workers(app):
         tasks = [asyncio.create_task(h.run()) for h in heaters.values()]
         tasks.extend(asyncio.create_task(h.schedule.run()) for h in heaters.values())
+        tasks.extend(asyncio.create_task(h.maintenance.run()) for h in heaters.values())
         yield
         for task in tasks:
             task.cancel()
@@ -101,6 +106,7 @@ def application(heaters, store, token):
             web.get("/v1/heaters/{id}", detail),
             web.get("/v1/heaters/{id}/history", history),
             web.post("/v1/heaters/{id}/commands", post),
+            web.put("/v1/heaters/{id}/maintenance", maintenance),
             web.get("/v1/commands/{key}", lookup),
             web.get("/v1/events", events),
             web.get("/v1/heaters/{id}/profile", profile),

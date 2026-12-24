@@ -33,6 +33,107 @@ class API(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
 
+    async def test_maintenance(self):
+        path = "/v1/heaters/demo/maintenance"
+        req = {
+            "action": "begin",
+            "observedAt": self.h.data["observedAt"],
+            "revision": 0,
+            "onSite": True,
+            "minutes": 1,
+            "previousGear": 4,
+        }
+        self.assertEqual((await self.client.put(path, json=req)).status, 401)
+
+        async def send(**changes):
+            return await self.client.put(
+                path, json={**req, **changes}, headers=self.auth
+            )
+
+        self.assertEqual((await send(onSite=False)).status, 400)
+        self.assertEqual((await send()).status, 400)
+        self.h.driver.data.update(state="running", mode="gear", gear=4)
+        self.h.publish(self.h.driver.data)
+        self.assertEqual((await send(observedAt="2000-01-01T00:00:00Z")).status, 400)
+        self.assertEqual((await send(minutes=0)).status, 400)
+        self.assertEqual((await send(minutes=21)).status, 400)
+        self.assertEqual((await send(previousGear=2)).status, 400)
+        self.assertFalse(self.h.driver.writes)
+        self.assertEqual((await send()).status, 200)
+        self.assertEqual((await send()).status, 409)
+        self.assertEqual(self.h.data["gear"], 10)
+        result = await self.h.maintenance.action(
+            {"action": "end", "revision": 2, "onSite": True}
+        )
+        self.assertEqual(result["phase"], "idle")
+        self.assertIsNone(result["lastCleanedAt"])
+        self.assertEqual(self.h.driver.writes, [("setGear", 10), ("setGear", 4)])
+
+    async def test_timed_restore(self):
+        m = self.h.maintenance
+        self.h.driver.data.update(state="running", mode="gear", gear=3)
+        self.h.publish(self.h.driver.data)
+        await m.action(
+            {
+                "action": "begin",
+                "observedAt": self.h.data["observedAt"],
+                "revision": 0,
+                "onSite": True,
+                "minutes": 2,
+                "previousGear": 3,
+            }
+        )
+        await m.tick()
+        self.assertEqual(self.h.data["gear"], 10)
+        m.deadline = 0
+        await m.tick()
+        self.assertEqual(self.h.data["gear"], 3)
+        self.assertEqual(m.snapshot()["phase"], "finished")
+        self.assertIsNone(m.snapshot()["lastCleanedAt"])
+        done = await m.action({"action": "complete", "onSite": True, "revision": 4})
+        self.assertIsNotNone(done["lastCleanedAt"])
+        self.assertEqual(done["runningSeconds"], 0)
+
+    async def test_interruption(self):
+        self.h.driver.data.update(state="running", mode="gear", gear=2)
+        self.h.publish(self.h.driver.data)
+        m = self.h.maintenance
+        await m.action(
+            {
+                "action": "begin",
+                "observedAt": self.h.data["observedAt"],
+                "revision": 0,
+                "onSite": True,
+                "minutes": 2,
+                "previousGear": 2,
+            }
+        )
+        self.h.publish(None)
+        await m.tick()
+        self.assertEqual(m.snapshot()["phase"], "check")
+        self.assertIsNone(m.snapshot()["lastCleanedAt"])
+        self.assertEqual(self.h.driver.writes, [("setGear", 10)])
+
+    async def test_override(self):
+        self.h.driver.data.update(state="running", mode="gear", gear=2)
+        self.h.publish(self.h.driver.data)
+        m = self.h.maintenance
+        await m.action(
+            {
+                "action": "begin",
+                "observedAt": self.h.data["observedAt"],
+                "revision": 0,
+                "onSite": True,
+                "minutes": 2,
+                "previousGear": 2,
+            }
+        )
+        self.h.publish({"state": "running", "mode": "gear", "gear": 1})
+        await m.tick()
+        self.assertEqual(m.snapshot()["phase"], "check")
+        self.assertIsNone(m.snapshot()["lastCleanedAt"])
+        self.assertEqual(self.h.driver.writes, [("setGear", 10)])
+
     async def test_round_trip(self):
         c = self.client
         self.assertEqual((await c.get("/v1/heaters")).status, 401)

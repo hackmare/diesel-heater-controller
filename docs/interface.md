@@ -91,3 +91,40 @@ does not cancel future entries. Use overrideUntil with an offset to pause.
 A window such as `{"days":[0],"start":"22:00","end":"05:00"}` permits
 scheduled target changes until Tuesday 05:00 exclusive. Overlaps are rejected.
 Windows never turn a heater off. There is no factory timer programming.
+
+## Attended HH10 run
+
+**Do not run remotely.** Stay beside the physical controller and be ready to
+reduce power yourself. A lost link, controller crash or unconfirmed command can
+leave the heater at maximum output. This is ordinary gear 10. It has no
+verified factory cleaning effect. Use only where permitted by the heater manual.
+
+Each snapshot includes `maintenance`. Its `runningSeconds` counts intervals
+under seven seconds bounded by two fault-free running reports. It excludes
+time without observations. SQLite retains the total per heater ID independently
+of history pruning. Keep IDs unique and stable. Before the first recorded
+cleaning the total starts at `trackingSince` and `lastCleanedAt` is null.
+
+An authenticated PUT to `/v1/heaters/{id}/maintenance` accepts an object with
+`action`, current maintenance `revision` and explicit `onSite: true`. Only
+`begin` takes three additional fields, `previousGear` matching the current
+gear (1–9), `observedAt` copied from a snapshot less than 12 seconds old,
+and integer `minutes` (1–20). This software limit is not a recommended duration.
+The operator assertion cannot verify location. Never automate this endpoint.
+
+The controller uses the existing setGear permission. It requires the heater
+to be running in gear mode and never starts it or changes modes. A monotonic
+timer starts with the HH10 request. The controller verifies readback, then
+requests the original gear at expiry or on `end`. The heater stays in gear mode.
+The timer does not enforce a physical cutoff. Schedules and factory timers
+are unchanged. Temperature changes during gear mode can be rejected.
+
+Responses and maintenance events include the new revision and phase.
+During starting, running and restoring, monitor the panel. A full timed return
+with verified readback enters finished. Only `complete` from finished records
+cleaning and resets the counter. Ending early keeps the hours. An interruption,
+manual override, unverified return or controller restart during a cycle enters
+check. Inspect the heater immediately and lower power locally if needed.
+Use `dismiss` after checking the panel to clear check or finished without
+resetting hours. A conflict or uncertain response requires inspection before
+any further action. No high-power commands are replayed.

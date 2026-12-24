@@ -37,6 +37,10 @@ class Store:
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, heater TEXT, kind TEXT, at REAL, body TEXT);
         CREATE INDEX IF NOT EXISTS timeline ON events(heater,seq);
+        CREATE TABLE IF NOT EXISTS maintenance(
+            heater TEXT PRIMARY KEY, seconds REAL NOT NULL DEFAULT 0,
+            tracked TEXT NOT NULL, cleaned TEXT, cycle TEXT, revision INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, input TEXT, result TEXT);
         """)
         self.next_cleanup = 0
@@ -155,13 +159,20 @@ class Heater:
     def __init__(self, name, connector: Connector, binding, store):
         validate_heater_id(name)
         self.id, self.driver, self.binding, self.store = name, connector, binding, store
+        from .maintenance import Maintenance
         from .schedule import Schedule
 
+        self.store.db.execute(
+            "INSERT OR IGNORE INTO maintenance(heater,tracked) VALUES (?,?)",
+            (name, utc()),
+        )
         self.schedule = Schedule(self)
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.epoch = 0
         self.last = None
+
+        self.maintenance = Maintenance(self)
         self.revision = 0
         self.data = {
             "state": "unknown",
@@ -174,18 +185,21 @@ class Heater:
         return dict(
             self.data,
             heaterId=self.id,
+            maintenance=self.maintenance.snapshot(),
             apiVersion=1,
             capabilities=self.driver.capabilities(),
             connected=self.last is not None and time.monotonic() - self.last < 7,
         )
 
     def publish(self, report):
+        now = time.monotonic()
+        self.maintenance.observe(report, now)
         if report is None:
             self.epoch += 1
             self.last = None
         else:
             self.data = dict(report, observedAt=utc())
-            self.last = time.monotonic()
+            self.last = now
         self.revision += 1
         self.changed.set()
         self.store.emit(self.id, "snapshot", self.snapshot())
@@ -213,7 +227,11 @@ class Heater:
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
 
-    async def command(self, cmd, *, internal=False, profile_revision=None):
+    async def command(self, cmd, **options):
+        async with self.lock:
+            return await self._command_locked(cmd, **options)
+
+    async def _command_locked(self, cmd, *, internal=False, profile_revision=None):
         if not isinstance(cmd, dict) or set(cmd) != {
             "requestId",
             "operation",
@@ -234,43 +252,42 @@ class Heater:
             raise ValueError("Invalid request")
         expiry = instant(cmd["expiresAt"])
         payload = encode([self.id, cmd])
-        async with self.lock:
-            existing = self.store.lookup(key, payload)
-            if existing:
-                return existing
-            result = dict(cmd, heaterId=self.id, status="pending", attemptedAt=utc())
-            self.store.db.execute(
-                "INSERT INTO commands VALUES (?,?,?)", (key, payload, encode(result))
-            )
-            self.store.emit(self.id, "command", result)
+        existing = self.store.lookup(key, payload)
+        if existing:
+            return existing
+        result = dict(cmd, heaterId=self.id, status="pending", attemptedAt=utc())
+        self.store.db.execute(
+            "INSERT INTO commands VALUES (?,?,?)", (key, payload, encode(result))
+        )
+        self.store.emit(self.id, "command", result)
 
-            def end(status, reason):
-                return self.store.complete(result, status, reason)
+        def end(status, reason):
+            return self.store.complete(result, status, reason)
 
-            s = self.snapshot()
-            if expiry <= time.time():
-                return end("rejected", "expired")
-            if internal and self.schedule.profile["revision"] != profile_revision:
-                return end("rejected", "profile changed")
-            why = validate(s, op, v)
-            if why:
-                return end("rejected", why)
-            if matches(s, op, v):
-                return end("verified", "already set")
-            epoch, rev = self.epoch, self.revision
-            try:
-                async with asyncio.timeout(9):
-                    await self.driver.apply(op, v)
-                    while True:
-                        if epoch != self.epoch:
-                            return end("unknown", "link lost")
-                        if (
-                            self.revision > rev
-                            and self.snapshot()["connected"]
-                            and matches(self.data, op, v)
-                        ):
-                            return end("verified", "device readback")
-                        self.changed.clear()
-                        await self.changed.wait()
-            except Exception:  # noqa: BLE001 - isolate transport failures
-                return end("unknown", "no confirmed readback")
+        s = self.snapshot()
+        if expiry <= time.time():
+            return end("rejected", "expired")
+        if internal and self.schedule.profile["revision"] != profile_revision:
+            return end("rejected", "profile changed")
+        why = validate(s, op, v)
+        if why:
+            return end("rejected", why)
+        if matches(s, op, v):
+            return end("verified", "already set")
+        epoch, rev = self.epoch, self.revision
+        try:
+            async with asyncio.timeout(9):
+                await self.driver.apply(op, v)
+                while True:
+                    if epoch != self.epoch:
+                        return end("unknown", "link lost")
+                    if (
+                        self.revision > rev
+                        and self.snapshot()["connected"]
+                        and matches(self.data, op, v)
+                    ):
+                        return end("verified", "device readback")
+                    self.changed.clear()
+                    await self.changed.wait()
+        except Exception:  # noqa: BLE001 - isolate transport failures
+            return end("unknown", "no confirmed readback")
