@@ -281,3 +281,42 @@ check. Inspect the heater immediately and lower power locally if needed.
 Use `dismiss` after checking the panel to clear check or finished without
 resetting hours. A conflict or uncertain response requires inspection before
 any further action. No high-power commands are replayed.
+
+## Connection watchdog
+
+Each snapshot includes the nullable string `linkIssue` and integer
+`consecutiveFailures`. Connectors can report a fixed `health_code` on
+connection exceptions. The controller accepts `discovery_start_timeout`,
+`discovery_stop_timeout`, `discovery_start_failed`, `discovery_stop_failed`
+and `device_not_seen`. Other failures report `connect_failed`,
+`connect_timeout`, `telemetry_failed` or `telemetry_timeout`. Older connectors
+continue to work with these generic codes.
+
+The counter is local to each heater and process. It resets when a fresh
+observation arrives. A null issue alone cannot establish readiness. Always
+check `connected`. The service logs the retry delay and the first successful
+observation after an outage. The watchdog does not issue heater commands,
+restart Bluetooth or change scheduling permissions.
+
+### Health reporting
+
+Live snapshots carry a per-heater `health` summary. Event streams and history
+also carry `health` transitions. Authenticated `GET /v1/heaters/{id}/health`
+returns the latest 100 health records, newest first, including sequence, UTC
+time (`at`), event code and counters. Health events expire after 30 days.
+The current summary survives pruning and controller restarts in the same database.
+
+The first controller start establishes a baseline. Subsequent starts for that
+heater increment `controllerRestarts`. A fresh reading after failed attempts
+increments `reconnections`. The latest issue and its time remain after recovery.
+For supported connectors a shared read-only probe checks the Bluetooth service
+roughly every 15 seconds. A changed service invocation increments
+`bluetoothRestarts` once, even if multiple restarts occurred between probes.
+Times describe detection. A service restart does not prove why a link failed.
+
+Optional top-level configuration `"bluetoothRecovery": true` enables shared
+Bluetooth service recovery on compatible connectors. Three consecutive discovery
+startup timeouts trigger an attempt if no heater in the group has fresh telemetry.
+Attempts are persisted and limited to one every five minutes and three per hour.
+Recovery request and outcome events appear in the health feed. Fresh heater
+telemetry confirms link recovery. The default is disabled.
