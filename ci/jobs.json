@@ -1,0 +1,8 @@
+{
+  "_about": "What the CI box's poller runs for this repository (same schema as auvsim's ci/jobs.json). Each job is `ci/run <id>`. The poller reads this file from the PR's BASE commit (main), never from the PR itself, so a PR can't drop its own checks. when: pr (a PR whose changes match paths), main (a push to main matching paths). Paths use GitHub's glob rules (** crosses folders). tests = the hosted Checks workflow's steps (Python 3.12, pip install ., unittest).",
+  "schema": 1,
+  "jobs": [
+    {"id": "tests", "name": "unit tests (Python 3.12)", "timeout_minutes": 10, "when": ["pr", "main"],
+     "paths": ["diesel_heater_controller/**", "tests/**", "pyproject.toml", "README.md", "docs/**", "services/**", "ci/**"]}
+  ]
+}

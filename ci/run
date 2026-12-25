@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# ci/run <job>: this repository's CI jobs, as one command, for the CI box's poller (ci/jobs.json says which jobs run,
+# when, and for which paths) and by hand from the repository root: `ci/run tests`. Same shape as auvsim's ci/run.
+#
+# Jobs: tests. `ci/run list` prints them.
+#   tests  the hosted "Checks" workflow's steps (.github/workflows/checks.yml): pip install . into a private
+#          virtualenv, compileall tests, unittest discover -s tests. On Linux a skipped test fails the job (a skip
+#          looks like a pass); elsewhere it only warns, since some tests are Linux-only.
+#
+# Environment (all optional):
+#   CI_TMP     a private scratch folder for this job (default: a new mktemp -d, removed at the end). The job's copy of
+#              the commit, its virtualenv, HOME and XDG folders live under it, so nothing reaches the checkout or the
+#              next job (the box isn't wiped between jobs).
+#   CI_PYTHON  the Python 3.12 to use (default: python3.12, else python3 if it is 3.12), as checks.yml pins.
+#
+# The job runs the committed tree (git archive HEAD), not uncommitted changes.
+# Public repository: no docker, no secrets read, no network but PyPI (pip install . and its build backend). pip
+# resolves pyproject.toml's version ranges: the repository has no lockfile. A missing tool fails the job.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$ROOT"
+JOBS="tests"
+PY_VERSION="3.12"
+
+say() { printf '%s\n' "$*"; }
+fail() { say "ERROR: $*"; exit 1; }
+
+OWN_TMP=""
+setup_tmp() {
+  if [ -n "${CI_TMP:-}" ]; then
+    mkdir -p "$CI_TMP"
+  else
+    CI_TMP=$(mktemp -d)
+    OWN_TMP=$CI_TMP
+  fi
+  CI_TMP=$(cd -P "$CI_TMP" && pwd -P)
+  chmod 700 "$CI_TMP"
+}
+
+cleanup() {
+  local status=$?
+  if [ -n "$OWN_TMP" ]; then rm -rf "$OWN_TMP" 2>/dev/null || true; fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+python_ok() { "$1" -c "import sys; sys.exit(sys.version_info[:2] != tuple(map(int, '$PY_VERSION'.split('.'))))" 2>/dev/null; }
+
+job_env() {
+  local py=${CI_PYTHON:-} c
+  if [ -z "$py" ]; then
+    for c in "python$PY_VERSION" python3; do
+      if command -v "$c" >/dev/null 2>&1 && python_ok "$c"; then py=$c; break; fi
+    done
+  fi
+  [ -n "$py" ] && python_ok "$py" || fail "no Python $PY_VERSION (set CI_PYTHON, or install python$PY_VERSION)"
+  command -v git >/dev/null 2>&1 || fail "no git"
+  command -v tar >/dev/null 2>&1 || fail "no tar"
+  "$py" -m venv "$CI_TMP/venv"
+  local h="$CI_TMP/home"
+  mkdir -p "$h/.cache" "$h/.config" "$h/.local/state"
+  export HOME="$h" XDG_CACHE_HOME="$h/.cache" XDG_CONFIG_HOME="$h/.config" XDG_STATE_HOME="$h/.local/state"
+  export PIP_CACHE_DIR="$h/.cache/pip" PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 PYTHONDONTWRITEBYTECODE=1
+  export PATH="$CI_TMP/venv/bin:$PATH"
+  say "job env: venv and HOME under $CI_TMP; $(python --version)"
+}
+
+# The committed tree, copied under CI_TMP: pip's build files and the tests' files stay out of the checkout.
+copy_tree() {
+  local dest="$CI_TMP/src"
+  mkdir -p "$dest"
+  git -C "$ROOT" archive --format=tar HEAD | tar -x -C "$dest"
+  cd "$dest"
+}
+
+job_tests() {
+  job_env
+  copy_tree
+  say "== pip install ."
+  python -m pip install -q .
+  python -m pip list --format=freeze
+  say "== compileall tests"
+  python -m compileall -q tests
+  say "== unittest discover -s tests"
+  local log="$CI_TMP/unittest.log" status=0
+  python -m unittest discover -s tests 2>&1 | tee "$log" || status=$?
+  [ "$status" = 0 ] || fail "unittest failed (exit $status)"
+  if grep -qE '^OK \(.*skipped=' "$log"; then
+    if [ "$(uname -s)" = Linux ]; then
+      fail "tests were skipped on Linux (above): a skip looks like a pass"
+    fi
+    say "warning: tests were skipped on $(uname -s) (Linux-only tests); the box runs them"
+  fi
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────────────────────────────────────
+job=${1:-}
+case "$job" in
+  list) for j in $JOBS; do echo "$j"; done; exit 0 ;;
+  ""|-h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+case " $JOBS " in
+  *" $job "*) ;;
+  *) echo "unknown job: $job (ci/run list)" >&2; exit 2 ;;
+esac
+setup_tmp
+say "ci/run $job at $(git rev-parse --short HEAD 2>/dev/null || echo '?') in $CI_TMP"
+"job_${job//-/_}"
