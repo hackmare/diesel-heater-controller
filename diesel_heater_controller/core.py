@@ -190,6 +190,7 @@ class Heater:
         self.link_since = None
         self.link_issue = None
         self.link_failures = 0
+        self.discovery_timeouts = 0
 
         self.maintenance = Maintenance(self)
         self.revision = 0
@@ -233,6 +234,7 @@ class Heater:
                 self.health.recovered()
                 self.link_issue = None
                 self.link_failures = 0
+                self.discovery_timeouts = 0
             if self.last is None or now - self.last >= 7:
                 self.link_since = time.time()
             # A changed setpoint on a continuous live link can come from the
@@ -279,6 +281,10 @@ class Heater:
                 self.health.problem(code)
                 self.link_issue = code
                 self.link_failures += 1
+                if code == "discovery_start_timeout":
+                    self.discovery_timeouts += 1
+                else:
+                    self.discovery_timeouts = 0
                 logging.getLogger(__name__).warning(
                     "%s disconnected (%s, %s), failure %d, retry delay %ds",
                     self.id,

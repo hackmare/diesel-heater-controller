@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 from .core import encode, utc
 
@@ -109,7 +110,47 @@ class Health:
                 )
 
 
-async def watch_service(probe, targets):
+async def recover_if_needed(targets, now):
+    if not any(h.discovery_timeouts >= 3 for h in targets):
+        return
+    if any(h.snapshot()["connected"] for h in targets):
+        return
+    recover = getattr(targets[0].driver, "recover_service", None)
+    if recover is None:
+        return
+    db = targets[0].store.db
+    db.execute("CREATE TABLE IF NOT EXISTS bluetooth_recovery(at REAL NOT NULL)")
+    attempts = [
+        row[0]
+        for row in db.execute(
+            "SELECT at FROM bluetooth_recovery WHERE at > ?", (now - 3600,)
+        )
+    ]
+    if len(attempts) >= 3 or any(now - at < 300 for at in attempts):
+        return
+    # Reserve the attempt before any external operation, including blocked attempts.
+    db.execute("DELETE FROM bluetooth_recovery WHERE at <= ?", (now - 3600,))
+    db.execute("INSERT INTO bluetooth_recovery VALUES (?)", (now,))
+    for h in targets:
+        h.health.record("bluetooth_recovery_attempt")
+    try:
+        result = await asyncio.wait_for(recover(), 30)
+    except Exception:  # noqa: BLE001 - isolate recovery failures
+        result = "restart_failed"
+    if result not in {
+        "unsupported",
+        "inventory_unavailable",
+        "devices_connected",
+        "restart_requested",
+        "restart_failed",
+    }:
+        result = "restart_failed"
+    for h in targets:
+        h.health.record("bluetooth_recovery_" + result)
+        h.discovery_timeouts = 0
+
+
+async def watch_service(probe, targets, *, recovery=False):
     while True:
         try:
             state, invocation = await asyncio.wait_for(probe(), 6)
@@ -119,4 +160,6 @@ async def watch_service(probe, targets):
             h.health.service(state, invocation)
         if state == "unsupported":
             return
+        if recovery and state == "active":
+            await recover_if_needed(targets, time.time())
         await asyncio.sleep(15)

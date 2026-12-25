@@ -313,3 +313,10 @@ For supported connectors a shared read-only probe checks the Bluetooth service
 roughly every 15 seconds. A changed service invocation increments
 `bluetoothRestarts` once, even if multiple restarts occurred between probes.
 Times describe detection. A service restart does not prove why a link failed.
+
+Optional top-level configuration `"bluetoothRecovery": true` enables shared
+Bluetooth service recovery on compatible connectors. Three consecutive discovery
+startup timeouts trigger an attempt if no heater in the group has fresh telemetry.
+Attempts are persisted and limited to one every five minutes and three per hour.
+Recovery request and outcome events appear in the health feed. Fresh heater
+telemetry confirms link recovery. The default is disabled.

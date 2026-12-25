@@ -46,7 +46,10 @@ def build(config):
         heaters[name] = Heater(name, driver, binding, store)
     if not heaters:
         raise ValueError("No heaters configured")
-    return application(heaters, store, config["token"])
+    recovery = config.get("bluetoothRecovery", False)
+    if type(recovery) is not bool:
+        raise ValueError("bluetoothRecovery must be boolean")
+    return application(heaters, store, config["token"], bluetooth_recovery=recovery)
 
 
 def main():

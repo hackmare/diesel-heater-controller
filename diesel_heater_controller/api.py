@@ -8,7 +8,7 @@ from .core import Conflict, encode
 from .health import watch_service
 
 
-def application(heaters, store, token):
+def application(heaters, store, token, *, bluetooth_recovery=False):
     if not isinstance(token, str) or len(token) < 32 or not token.isascii():
         raise ValueError("Use a strong local token")
 
@@ -117,7 +117,9 @@ def application(heaters, store, token):
                 probes.setdefault(probe, []).append(h)
         tasks = [asyncio.create_task(h.run()) for h in heaters.values()]
         tasks.extend(
-            asyncio.create_task(watch_service(probe, targets))
+            asyncio.create_task(
+                watch_service(probe, targets, recovery=bluetooth_recovery)
+            )
             for probe, targets in probes.items()
         )
         tasks.extend(asyncio.create_task(h.schedule.run()) for h in heaters.values())
