@@ -173,6 +173,105 @@ class API(unittest.IsolatedAsyncioTestCase):
         await self.h.maintenance.tick()
         self.assertEqual(driver.writes, [("setMode", "gear")])
 
+    async def test_cleaning_resumes_a_temperature_change_due_during_run(self):
+        request = self.thermostat_cleaning_request()
+        due = datetime.now(timezone.utc) + timedelta(seconds=2)
+        profile = self.h.schedule.save(
+            {
+                **self.h.schedule.profile,
+                "enabled": True,
+                "zone": "UTC",
+                "entries": [{"at": due.isoformat(), "targetC": 23}],
+            }
+        )
+        previous_profile = self.h.schedule.profiles.active
+        await self.h.maintenance.action(request)
+        await asyncio.sleep(2.3)
+        await self.h.schedule.tick(due.timestamp() + 0.3)
+        self.assertEqual(self.h.data["gear"], 10)
+        self.assertNotIn(("setTargetC", 23), self.h.driver.writes)
+        self.h.maintenance.deadline = 0
+        await self.h.maintenance.tick()
+        result = self.h.maintenance.snapshot()
+        self.assertEqual(result["phase"], "finished")
+        self.assertEqual(result["restoredTargetC"], 23)
+        self.assertTrue(result["restoredScheduleEnabled"])
+        self.assertEqual(self.h.data["mode"], "thermostat")
+        self.assertEqual(self.h.data["targetC"], 23)
+        self.assertEqual(self.h.schedule.profile, profile)
+        self.assertEqual(self.h.schedule.profiles.active, previous_profile)
+        self.assertIsNone(self.h.schedule.manual_at)
+
+    async def test_scheduled_stop_interrupts_thermostat_cleaning(self):
+        request = self.thermostat_cleaning_request()
+        due = datetime.now(timezone.utc) + timedelta(seconds=2)
+        self.h.schedule.save(
+            {
+                **self.h.schedule.profile,
+                "enabled": True,
+                "zone": "UTC",
+                "entries": [{"at": due.isoformat(), "action": "stop"}],
+            }
+        )
+        await self.h.maintenance.action(request)
+        await asyncio.sleep(2.3)
+        await self.h.schedule.tick(due.timestamp() + 0.3)
+        self.assertIn(self.h.data["state"], ("off", "cooling"))
+        self.assertEqual(self.h.maintenance.snapshot()["phase"], "check")
+        writes = self.h.driver.writes[:]
+        await self.h.maintenance.tick()
+        self.assertEqual(self.h.driver.writes, writes)
+
+    async def test_cleaning_preserves_manual_hold_when_no_schedule_change_is_due(self):
+        self.thermostat_cleaning_request()
+        self.h.schedule.save(
+            {
+                **self.h.schedule.profile,
+                "enabled": True,
+                "zone": "UTC",
+                "entries": [{"days": list(range(7)), "time": "00:00", "targetC": 25}],
+            }
+        )
+        await self.h.command(cmd("manual-before-clean", v=21))
+        manual_at = self.h.schedule.manual_at
+        request = self.thermostat_cleaning_request()
+        await self.h.maintenance.action(request)
+        await self.h.maintenance.action(
+            {"action": "end", "revision": 2, "onSite": True}
+        )
+        self.assertEqual(self.h.data["targetC"], 21)
+        self.assertEqual(self.h.schedule.manual_at, manual_at)
+
+    async def test_cleaning_resumes_newly_activated_profile(self):
+        request = self.thermostat_cleaning_request()
+        library = self.h.schedule.profiles
+        library.update(
+            {
+                "name": "Weekend",
+                "action": "create",
+                "revision": library.revision,
+                "profile": {
+                    **self.h.schedule.profile,
+                    "enabled": True,
+                    "zone": "UTC",
+                    "entries": [
+                        {"days": list(range(7)), "time": "00:00", "targetC": 24}
+                    ],
+                },
+                "calendar": [],
+            }
+        )
+        await self.h.maintenance.action(request)
+        library.update(
+            {"name": "Weekend", "action": "activate", "revision": library.revision}
+        )
+        await self.h.maintenance.action(
+            {"action": "end", "revision": 2, "onSite": True}
+        )
+        self.assertEqual(library.active, "Weekend")
+        self.assertEqual(self.h.data["targetC"], 24)
+        self.assertTrue(self.h.schedule.profile["enabled"])
+
     async def test_timed_restore(self):
         m = self.h.maintenance
         self.h.driver.data.update(state="running", mode="gear", gear=3)

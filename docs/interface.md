@@ -272,12 +272,15 @@ The controller requires an already-running, fault-free heater and the
 permissions needed for HH10 and restoration. It temporarily switches a
 thermostat to gear mode and verifies each command before proceeding. A
 monotonic timer bounds the supervised run. At expiry or on `end`, it restores
-the previous gear or thermostat mode, previous temperature and known
-automatic start/stop setting, verifying each required change. It never sends
+the previous gear or thermostat mode and known automatic start/stop setting,
+verifying each required change. Thermostat cleaning preserves the active profile
+and scheduling configuration. Temperature changes due during cleaning are
+applied on return, while an existing manual hold remains until the next
+scheduled change. It never sends
 a delayed start command. If a change or restoration cannot be verified,
 inspect the physical controller. The timer does not enforce a physical
-cutoff. Schedules and factory timers remain in effect. Temperature changes
-during gear mode can be rejected.
+cutoff. Scheduled power changes and factory timers remain in effect and can interrupt
+the run. Temperature changes during ordinary gear mode can be rejected.
 
 Responses and maintenance events include the new revision and phase.
 During starting, running and restoring, monitor the panel. A full timed return

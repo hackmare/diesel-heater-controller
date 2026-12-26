@@ -151,6 +151,7 @@ class Maintenance:
             if m["revision"] != request["revision"]:
                 raise Conflict("Cycle changed")
             if action == "begin":
+                started = time.time()
                 minutes = request["minutes"]
                 gear = request["previousGear"]
                 thermostat = request.get("previousMode") == "thermostat"
@@ -187,6 +188,7 @@ class Maintenance:
                         "previousTargetC": target,
                         "previousAutoStartStop": auto,
                         "previousGear": None,
+                        **self.h.schedule.cleaning_context(started),
                     }
                 else:
                     if (
@@ -198,7 +200,10 @@ class Maintenance:
                     ):
                         raise ValueError("Need a running heater in a lower gear")
                     self.cycle = {"previousMode": "gear", "previousGear": gear}
-                self.cycle.update(minutes=minutes, startedAt=utc())
+                self.cycle.update(
+                    minutes=minutes,
+                    startedAt=datetime.fromtimestamp(started, UTC).isoformat(),
+                )
                 self.transition("starting")
                 deadline = time.monotonic() + 60 * minutes
                 epoch = self.h.epoch
@@ -244,8 +249,9 @@ class Maintenance:
             if not await self.command(operation, value):
                 raise Conflict("Check physical heater")
             if thermostat:
+                target = self.h.schedule.target_after_cleaning(self.cycle, time.time())
                 for op, field, expected in [
-                    ("setTargetC", "targetC", self.cycle["previousTargetC"]),
+                    ("setTargetC", "targetC", target),
                     (
                         "setAutoStartStop",
                         "autoStartStop",
@@ -275,7 +281,7 @@ class Maintenance:
                             and current["state"] in ("off", "cooling")
                         )
                     )
-                    or current.get("targetC") != self.cycle["previousTargetC"]
+                    or current.get("targetC") != target
                     or (
                         self.cycle["previousAutoStartStop"] is not None
                         and current.get("autoStartStop")
@@ -283,6 +289,10 @@ class Maintenance:
                     )
                 ):
                     raise Conflict("Check physical heater")
+                self.cycle["restoredTargetC"] = target
+                self.cycle["restoredScheduleEnabled"] = self.h.schedule.profile[
+                    "enabled"
+                ]
             self.transition("finished" if elapsed else "idle")
         finally:
             if self.cycle["phase"] == "restoring":

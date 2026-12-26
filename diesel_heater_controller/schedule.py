@@ -429,6 +429,62 @@ class Schedule:
         self.h.store.emit(self.h.id, "profile", new)
         return new
 
+    def cleaning_context(self, now):
+        p = self.profile
+        current = winner(p, now) if permitted(p, now) else None
+        return {
+            "previousScheduleEnabled": p["enabled"],
+            "previousProfile": self.profiles.active,
+            "previousScheduleEntry": current[2] if current else None,
+        }
+
+    def target_after_cleaning(self, cycle, now):
+        """Resume the live schedule while retaining a manual hold until a change."""
+        p = self.profile
+        previous = cycle["previousTargetC"]
+        if not permitted(p, now) or (
+            not self.h.driver.capabilities()["simulated"]
+            and self.h.binding.get("allowSchedule") is not True
+        ):
+            return previous
+        started = instant(cycle["startedAt"])
+        latest = max(
+            (
+                (t, value)
+                for t, op, value in changes(p, max(started, self.saved_at), now)
+                if op == "setTargetC"
+            ),
+            default=None,
+        )
+        current = winner(p, now)
+        if latest is None:
+            # A newly selected or edited active profile can take effect during
+            # cleaning even without another time boundary.
+            if (
+                self.saved_at < started
+                or not current
+                or (
+                    self.profiles.active == cycle.get("previousProfile")
+                    and current[2] == cycle.get("previousScheduleEntry")
+                )
+                or not ("days" in current[2] or "until" in current[2])
+            ):
+                return previous
+            latest = (self.saved_at, current[2]["targetC"])
+        stamp, target = latest
+        if self.manual_at is not None and self.manual_at >= stamp:
+            return previous
+        if target is None:
+            restore = self.db.execute(
+                "SELECT target,until FROM period_restore WHERE heater=?", (self.h.id,)
+            ).fetchone()
+            target = restore[0] if restore and restore[1] == stamp else previous
+        if current and ("end" in current[2] or "until" in current[2]):
+            self.remember_target(stamp, now, previous_target=previous)
+        else:
+            self.clear_restore()
+        return target
+
     def note_recovery(self):
         # Only the first fresh observation following an outage arms recovery.
         self.recovery_pending = (self.h.epoch, self.profile["revision"])
@@ -530,6 +586,13 @@ class Schedule:
                 return
             if action == "stop" and events.get("target", (0,))[0] <= stamp:
                 return
+        cycle = h.maintenance.cycle
+        if cycle.get("previousMode") == "thermostat" and cycle["phase"] in (
+            "starting",
+            "running",
+            "restoring",
+        ):
+            return
         if "target" in events:
             t, op, value = events["target"]
             key = self.event_key(t, op)
@@ -571,7 +634,7 @@ class Schedule:
     def clear_restore(self):
         self.db.execute("DELETE FROM period_restore WHERE heater=?", (self.h.id,))
 
-    def remember_target(self, stamp, now):
+    def remember_target(self, stamp, now, *, previous_target=None):
         # Nested overrides share the target observed before the first period.
         active = [
             end
@@ -586,7 +649,12 @@ class Schedule:
             ON CONFLICT(heater) DO UPDATE SET
             target=CASE WHEN period_restore.until>=? THEN period_restore.target ELSE excluded.target END,
             until=excluded.until""",
-            (self.h.id, self.h.data["targetC"], until, stamp),
+            (
+                self.h.id,
+                self.h.data["targetC"] if previous_target is None else previous_target,
+                until,
+                stamp,
+            ),
         )
 
     def event_key(self, t, op):
