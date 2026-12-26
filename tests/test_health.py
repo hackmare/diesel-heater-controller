@@ -81,16 +81,16 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         a = Heater("a", Simulator(), {}, store)
         b = Heater("b", Simulator(), {}, store)
         a.driver.recover_service = AsyncMock(return_value="restart_requested")
-        a.discovery_timeouts = 2
+        a.discovery_failures = 2
         await recover_if_needed([a, b], 10000)
         a.driver.recover_service.assert_not_awaited()
-        a.discovery_timeouts = 3
+        a.discovery_failures = 3
         b.publish(b.driver.data)
         await recover_if_needed([a, b], 10000)
         a.driver.recover_service.assert_not_awaited()
         b.publish(None)
         for stamp in (10000, 10001, 10300, 10600, 10900):
-            a.discovery_timeouts = 3
+            a.discovery_failures = 3
             await recover_if_needed([a, b], stamp)
         self.assertEqual(a.driver.recover_service.await_count, 3)
         self.assertEqual(b.health.data["event"], "bluetooth_recovery_restart_requested")

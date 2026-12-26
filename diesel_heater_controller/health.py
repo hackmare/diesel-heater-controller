@@ -24,6 +24,18 @@ CODES = {
 }
 
 
+# A scanner that cannot stop is just as unusable as one that cannot start.
+# A successful scan with no heater present is not a service failure.
+DISCOVERY_FAILURES = frozenset(
+    {
+        "discovery_start_timeout",
+        "discovery_start_failed",
+        "discovery_stop_timeout",
+        "discovery_stop_failed",
+    }
+)
+
+
 def reason(exc, phase):
     code = getattr(exc, "health_code", None)
     if isinstance(code, str) and code in CODES:
@@ -111,7 +123,7 @@ class Health:
 
 
 async def recover_if_needed(targets, now):
-    if not any(h.discovery_timeouts >= 3 for h in targets):
+    if not any(h.discovery_failures >= 3 for h in targets):
         return
     if any(h.snapshot()["connected"] for h in targets):
         return
@@ -147,7 +159,7 @@ async def recover_if_needed(targets, now):
         result = "restart_failed"
     for h in targets:
         h.health.record("bluetooth_recovery_" + result)
-        h.discovery_timeouts = 0
+        h.discovery_failures = 0
 
 
 async def watch_service(probe, targets, *, recovery=False):

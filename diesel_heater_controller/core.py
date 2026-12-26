@@ -190,7 +190,7 @@ class Heater:
         self.link_since = None
         self.link_issue = None
         self.link_failures = 0
-        self.discovery_timeouts = 0
+        self.discovery_failures = 0
 
         self.maintenance = Maintenance(self)
         self.revision = 0
@@ -232,9 +232,16 @@ class Heater:
                     self.link_issue,
                 )
                 self.health.recovered()
+                previous = self.data.get("targetC")
+                reported = report.get("targetC")
+                if previous is not None and reported is not None:
+                    if previous == reported:
+                        self.schedule.note_recovery()
+                    else:
+                        self.schedule.note_manual()
                 self.link_issue = None
                 self.link_failures = 0
-                self.discovery_timeouts = 0
+                self.discovery_failures = 0
             if self.last is None or now - self.last >= 7:
                 self.link_since = time.time()
             # A changed setpoint on a continuous live link can come from the
@@ -275,16 +282,16 @@ class Heater:
                     self.publish(item)
                     delay = 1
             except Exception as exc:  # noqa: BLE001 - isolate each heater task
-                from .health import reason
+                from .health import DISCOVERY_FAILURES, reason
 
                 code = reason(exc, phase)
                 self.health.problem(code)
                 self.link_issue = code
                 self.link_failures += 1
-                if code == "discovery_start_timeout":
-                    self.discovery_timeouts += 1
+                if code in DISCOVERY_FAILURES:
+                    self.discovery_failures += 1
                 else:
-                    self.discovery_timeouts = 0
+                    self.discovery_failures = 0
                 logging.getLogger(__name__).warning(
                     "%s disconnected (%s, %s), failure %d, retry delay %ds",
                     self.id,
