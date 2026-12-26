@@ -258,19 +258,26 @@ Snapshots expose both settings and `reminderDue`, true once the observed runtime
 reaches the interval. Changing settings preserves the hours. Neither saving
 settings nor reaching the interval starts a run.
 
-For cycle operations, an authenticated PUT to `/v1/heaters/{id}/maintenance` accepts an object with
-`action`, current maintenance `revision` and explicit `onSite: true`. Only
-`begin` takes three additional fields, `previousGear` matching the current
-gear (1–9), `observedAt` copied from a snapshot less than 12 seconds old,
-and integer `minutes` (1–20). This software limit is not a recommended duration.
+For cycle operations, an authenticated PUT to `/v1/heaters/{id}/maintenance`
+accepts `action`, current maintenance `revision` and explicit `onSite: true`.
+A gear-mode `begin` also takes `previousGear` matching the current gear
+(1–9), `observedAt` from a snapshot less than 12 seconds old, and integer
+`minutes` (1–20). A thermostat-mode `begin` supplies those fields with
+`previousGear: null` plus `previousMode: "thermostat"`,
+`previousTargetC` and `previousAutoStartStop` matching the observation.
+Snapshots advertising `maintenance.thermostatStart: true` support this mode.
 The operator assertion cannot verify location. Never automate this endpoint.
 
-The controller uses the existing setGear permission. It requires the heater
-to be running in gear mode and never starts it or changes modes. A monotonic
-timer starts with the HH10 request. The controller verifies readback, then
-requests the original gear at expiry or on `end`. The heater stays in gear mode.
-The timer does not enforce a physical cutoff. Schedules and factory timers
-are unchanged. Temperature changes during gear mode can be rejected.
+The controller requires an already-running, fault-free heater and the
+permissions needed for HH10 and restoration. It temporarily switches a
+thermostat to gear mode and verifies each command before proceeding. A
+monotonic timer bounds the supervised run. At expiry or on `end`, it restores
+the previous gear or thermostat mode, previous temperature and known
+automatic start/stop setting, verifying each required change. It never sends
+a delayed start command. If a change or restoration cannot be verified,
+inspect the physical controller. The timer does not enforce a physical
+cutoff. Schedules and factory timers remain in effect. Temperature changes
+during gear mode can be rejected.
 
 Responses and maintenance events include the new revision and phase.
 During starting, running and restoring, monitor the panel. A full timed return

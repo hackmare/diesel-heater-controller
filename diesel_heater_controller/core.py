@@ -314,7 +314,9 @@ class Heater:
         async with self.lock:
             return await self._command_locked(cmd, **options)
 
-    async def _command_locked(self, cmd, *, internal=False, profile_revision=None):
+    async def _command_locked(
+        self, cmd, *, internal=False, profile_revision=None, maintenance=False
+    ):
         if not isinstance(cmd, dict) or set(cmd) != {
             "requestId",
             "operation",
@@ -355,7 +357,11 @@ class Heater:
         why = validate(s, op, v)
         if why:
             return end("rejected", why)
-        if not internal and op in ("setTargetC", "start", "stop", "setMode"):
+        if (
+            not internal
+            and not maintenance
+            and op in ("setTargetC", "start", "stop", "setMode")
+        ):
             # An operator command after saving wins over a pending profile update.
             self.schedule.note_manual(op)
         if matches(s, op, v):

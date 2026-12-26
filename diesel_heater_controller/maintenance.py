@@ -1,4 +1,4 @@
-"""Attended, manually requested high power. Never ignite or change mode."""
+"""Attended high power, with verified temporary mode change and restoration."""
 
 import asyncio
 import json
@@ -50,6 +50,7 @@ class Maintenance:
             (self.h.id,),
         ).fetchone()
         return {
+            "thermostatStart": True,
             "runningSeconds": int(seconds),
             "trackingSince": tracked,
             "lastCleanedAt": cleaned,
@@ -87,14 +88,15 @@ class Maintenance:
             self.last = None
         self.h.store.emit(self.h.id, "maintenance", self.snapshot())
 
-    async def gear(self, value):
+    async def command(self, operation, value):
         result = await self.h._command_locked(
             {
                 "requestId": str(uuid4()),
-                "operation": "setGear",
+                "operation": operation,
                 "value": value,
                 "expiresAt": (datetime.now(UTC) + timedelta(seconds=10)).isoformat(),
-            }
+            },
+            maintenance=True,
         )
         return result["status"] == "verified"
 
@@ -135,6 +137,10 @@ class Maintenance:
         keys = {"revision", "action", "onSite"}
         if action == "begin":
             keys.update(("minutes", "previousGear", "observedAt"))
+            if request.get("previousMode") == "thermostat":
+                keys.update(
+                    ("previousMode", "previousTargetC", "previousAutoStartStop")
+                )
         if set(request) != keys:
             raise ValueError("Invalid fields")
         if self.h.lock.locked():
@@ -147,27 +153,61 @@ class Maintenance:
             if action == "begin":
                 minutes = request["minutes"]
                 gear = request["previousGear"]
+                thermostat = request.get("previousMode") == "thermostat"
                 if (
                     m["phase"] != "idle"
                     or not 0 <= time.time() - instant(request["observedAt"]) < 12
                     or type(minutes) is not int
                     or not 1 <= minutes <= 20
-                    or type(gear) is not int
-                    or not 1 <= gear < 10
-                    or gear != s.get("gear")
-                    or validate(s, "setGear", 10)
-                    or validate(s, "setGear", gear)
                 ):
-                    raise ValueError("Need a running heater in a lower gear")
-                self.cycle = {
-                    "previousGear": gear,
-                    "minutes": minutes,
-                    "startedAt": utc(),
-                }
+                    raise ValueError("Need fresh observations and an idle cycle")
+                if thermostat:
+                    target = request["previousTargetC"]
+                    auto = request["previousAutoStartStop"]
+                    caps = s["capabilities"]
+                    if (
+                        s["mode"] != "thermostat"
+                        or gear is not None
+                        or s.get("gear") is not None
+                        or target != s.get("targetC")
+                        or auto != s.get("autoStartStop")
+                        or validate(s, "setMode", "gear")
+                        or validate(s, "setTargetC", target)
+                        or "setGear" not in caps["operations"]
+                        or not caps.get("gearRange")
+                        or caps["gearRange"][1] != 10
+                        or (caps.get("autoStartStop") and type(auto) is not bool)
+                        or (auto is not None and validate(s, "setAutoStartStop", auto))
+                    ):
+                        raise ValueError(
+                            "Need a running thermostat with restorable settings"
+                        )
+                    self.cycle = {
+                        "previousMode": "thermostat",
+                        "previousTargetC": target,
+                        "previousAutoStartStop": auto,
+                        "previousGear": None,
+                    }
+                else:
+                    if (
+                        type(gear) is not int
+                        or not 1 <= gear < 10
+                        or gear != s.get("gear")
+                        or validate(s, "setGear", 10)
+                        or validate(s, "setGear", gear)
+                    ):
+                        raise ValueError("Need a running heater in a lower gear")
+                    self.cycle = {"previousMode": "gear", "previousGear": gear}
+                self.cycle.update(minutes=minutes, startedAt=utc())
                 self.transition("starting")
                 deadline = time.monotonic() + 60 * minutes
+                epoch = self.h.epoch
                 try:
-                    if not await self.gear(10):
+                    if thermostat and not await self.command("setMode", "gear"):
+                        raise Conflict("Check physical heater")
+                    if epoch != self.h.epoch or not await self.command("setGear", 10):
+                        raise Conflict("Check physical heater")
+                    if epoch != self.h.epoch:
                         raise Conflict("Check physical heater")
                     self.deadline = deadline
                     self.transition("running")
@@ -192,13 +232,57 @@ class Maintenance:
 
     async def restore(self, elapsed):
         s = self.h.snapshot()
-        if s.get("gear") != 10 or validate(s, "setGear", self.cycle["previousGear"]):
+        thermostat = self.cycle.get("previousMode") == "thermostat"
+        operation = "setMode" if thermostat else "setGear"
+        value = "thermostat" if thermostat else self.cycle["previousGear"]
+        if s.get("gear") != 10 or validate(s, operation, value):
             self.transition("check")
             raise Conflict("Check physical heater")
         self.transition("restoring")
+        epoch = self.h.epoch
         try:
-            if not await self.gear(self.cycle["previousGear"]):
+            if not await self.command(operation, value):
                 raise Conflict("Check physical heater")
+            if thermostat:
+                for op, field, expected in [
+                    ("setTargetC", "targetC", self.cycle["previousTargetC"]),
+                    (
+                        "setAutoStartStop",
+                        "autoStartStop",
+                        self.cycle["previousAutoStartStop"],
+                    ),
+                ]:
+                    current = self.h.snapshot()
+                    if expected is None or current.get(field) == expected:
+                        continue
+                    if (
+                        epoch != self.h.epoch
+                        or current["state"] != "running"
+                        or current.get("mode") != "thermostat"
+                        or not await self.command(op, expected)
+                    ):
+                        raise Conflict("Check physical heater")
+                current = self.h.snapshot()
+                if (
+                    epoch != self.h.epoch
+                    or not current["connected"]
+                    or current.get("fault") is not None
+                    or current.get("gear") == 10
+                    or (
+                        current.get("mode") != "thermostat"
+                        and not (
+                            current.get("mode") is None
+                            and current["state"] in ("off", "cooling")
+                        )
+                    )
+                    or current.get("targetC") != self.cycle["previousTargetC"]
+                    or (
+                        self.cycle["previousAutoStartStop"] is not None
+                        and current.get("autoStartStop")
+                        != self.cycle["previousAutoStartStop"]
+                    )
+                ):
+                    raise Conflict("Check physical heater")
             self.transition("finished" if elapsed else "idle")
         finally:
             if self.cycle["phase"] == "restoring":
