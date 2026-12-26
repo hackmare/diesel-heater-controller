@@ -1,4 +1,4 @@
-"""Wall-clock scheduling. Deadlines are absolute. No catch-up outside the window."""
+"""Wall-clock scheduling with bounded command deadlines and target-only link recovery."""
 
 import asyncio
 import json
@@ -279,6 +279,7 @@ class Schedule:
         self.started = time.time()
         self._weekly_key = None
         self.pending_save = None
+        self.recovery_pending = None
 
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS manual_settings("
@@ -309,6 +310,7 @@ class Schedule:
         if not self.profile["enabled"]:
             return
         self.pending_save = None
+        self.recovery_pending = None
         self.manual_at = time.time()
         if operation in ("start", "stop"):
             self.power_manual = self.manual_at
@@ -427,6 +429,50 @@ class Schedule:
         self.h.store.emit(self.h.id, "profile", new)
         return new
 
+    def note_recovery(self):
+        # Only the first fresh observation following an outage arms recovery.
+        self.recovery_pending = (self.h.epoch, self.profile["revision"])
+
+    async def reconcile_missed_target(self, now):
+        pending, self.recovery_pending = self.recovery_pending, None
+        h, p = self.h, self.profile
+        if pending != (h.epoch, p["revision"]) or not self.ready_to_apply():
+            return
+        if not permitted(p, now):
+            return
+        # Take only the most recent effective target boundary. Do not replay
+        # stale power commands or expired scoped overrides.
+        latest = None
+        for t, op, value in changes(p, max(self.saved_at, now - 7 * 86400), now):
+            if op == "setTargetC":
+                latest = (t, value)
+            elif op == "stop":
+                latest = None
+        if latest is None:
+            return
+        t, value = latest
+        if value is None or (self.manual_at is not None and self.manual_at >= t):
+            return
+        original = h.store.lookup(self.event_key(t, "setTargetC"))
+        if not original or not (
+            original["status"] == "missed"
+            and original["reason"] == "schedule elapsed without submission"
+            or original["status"] == "rejected"
+            and original["reason"] == "no fresh connection"
+        ):
+            return
+        # Current target can be applied safely only to an already-running
+        # thermostat. A new id and deadline preserve the original missed event.
+        current = winner(p, now)
+        if not current or current[2]["targetC"] != value:
+            return
+        if "end" in current[2] or "until" in current[2]:
+            self.remember_target(t, now)
+        else:
+            self.clear_restore()
+        key = f"sched_{h.id}_recovery_{p['revision']}_{int(t * 1000)}"
+        await self.submit(now, "setTargetC", value, key, now)
+
     def ready_to_apply(self):
         s = self.h.snapshot()
         return (
@@ -449,6 +495,7 @@ class Schedule:
     async def _tick_locked(self, now):
         p = self.profile
         if not p["enabled"]:
+            self.recovery_pending = None
             return
         h = self.h
         if (
@@ -462,6 +509,7 @@ class Schedule:
             self.audit_gap(min(now, self.checked + 3660))
         pending, self.pending_save = self.pending_save, None
         if not permitted(p, now):
+            self.recovery_pending = None
             return
         events = {}
         for t, op, v in changes(p, max(self.saved_at, now - 60), now):
@@ -497,8 +545,12 @@ class Schedule:
             t, value = self.saved_at, entry[2]["targetC"]
             key = f"sched_{h.id}_save_{p['revision']}_{int(t * 1000)}"
         else:
+            if self.recovery_pending is not None:
+                await self.reconcile_missed_target(now)
             return
         if h.store.lookup(key):
+            if self.recovery_pending is not None:
+                await self.reconcile_missed_target(now)
             return
         current = winner(p, now)
         if value is None:

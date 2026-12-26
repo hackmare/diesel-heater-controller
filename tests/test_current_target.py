@@ -240,3 +240,42 @@ class SaveCurrent(unittest.IsolatedAsyncioTestCase):
         self.clock.return_value = midnight
         await self.schedule.tick(midnight)
         self.assertEqual(self.h.data["targetC"], 19)
+
+    async def missed_midnight(self):
+        self.schedule.save(daily())
+        await self.schedule.tick(self.now)
+        midnight = local("2026-12-25T00:00")
+        self.clock.return_value = midnight + 51
+        self.h.link_failures = 1
+        self.h.link_issue = "discovery_stop_failed"
+        self.h.publish(None)
+        await self.schedule.tick(midnight + 51)
+        original = self.h.store.lookup(self.schedule.event_key(midnight, "setTargetC"))
+        self.assertEqual(original["status"], "rejected")
+        self.assertEqual(original["reason"], "no fresh connection")
+        self.clock.return_value = midnight + 120
+        return midnight
+
+    async def test_reconcile_rejected_target_after_discovery_stop_failure(self):
+        midnight = await self.missed_midnight()
+        self.h.publish(self.h.driver.data)
+        await self.schedule.tick(midnight + 120)
+        await self.schedule.tick(midnight + 121)
+        self.assertEqual(self.h.driver.writes, [("setTargetC", 25), ("setTargetC", 19)])
+        key = f"sched_test_recovery_1_{int(midnight * 1000)}"
+        self.assertEqual(self.h.store.lookup(key)["status"], "verified")
+
+    async def test_recovery_respects_physical_manual_change(self):
+        midnight = await self.missed_midnight()
+        self.h.driver.data["targetC"] = 22
+        self.h.publish(self.h.driver.data)
+        await self.schedule.tick(midnight + 120)
+        self.assertEqual(self.h.driver.writes, [("setTargetC", 25)])
+        self.assertEqual(self.h.data["targetC"], 22)
+
+    async def test_recovery_does_not_reignite_off_heater(self):
+        midnight = await self.missed_midnight()
+        self.h.driver.data.update(state="off", autoStartStop=True)
+        self.h.publish(self.h.driver.data)
+        await self.schedule.tick(midnight + 120)
+        self.assertEqual(self.h.driver.writes, [("setTargetC", 25)])
