@@ -9,6 +9,10 @@ from uuid import uuid4
 
 from .core import Conflict, encode, instant, utc, validate
 
+WARMUP_SECONDS = 300
+STARTUP_TIMEOUT = 300
+COOLDOWN_TIMEOUT = 600
+
 
 class Maintenance:
     def __init__(self, heater):
@@ -25,7 +29,13 @@ class Maintenance:
         self.settings = self.cycle.pop(
             "settings", {"durationMinutes": 20, "intervalHours": 100}
         )
-        if self.cycle["phase"] in ("starting", "running", "restoring"):
+        if self.cycle["phase"] in (
+            "starting",
+            "warming",
+            "running",
+            "restoring",
+            "cooling",
+        ):
             # Never replay a power command after process restart.
             self.transition("check")
 
@@ -39,8 +49,33 @@ class Maintenance:
                 (now - self.last, self.h.id),
             )
         self.last = now if running else None
-        if self.cycle["phase"] == "running" and (
+        phase = self.cycle["phase"]
+        if phase == "running" and (
             not running or report.get("mode") != "gear" or report.get("gear") != 10
+        ):
+            self.transition("check")
+        elif phase == "warming" and (
+            not report
+            or report.get("fault") is not None
+            or report.get("state") not in ("starting", "running")
+            or (
+                self.cycle.get("warmupStartedAt")
+                and (
+                    not running
+                    or report.get("mode") != self.cycle["previousMode"]
+                    or (
+                        self.cycle["previousMode"] == "gear"
+                        and report.get("gear") != self.cycle["previousGear"]
+                    )
+                )
+            )
+        ):
+            self.cycle["issue"] = "Warm-up interrupted before HH10"
+            self.transition("check")
+        elif phase == "cooling" and (
+            not report
+            or report.get("fault") is not None
+            or report.get("state") not in ("cooling", "off")
         ):
             self.transition("check")
 
@@ -51,6 +86,8 @@ class Maintenance:
         ).fetchone()
         return {
             "thermostatStart": True,
+            "offStart": True,
+            "warmupSeconds": WARMUP_SECONDS,
             "runningSeconds": int(seconds),
             "trackingSince": tracked,
             "lastCleanedAt": cleaned,
@@ -68,7 +105,7 @@ class Maintenance:
         next_cycle = (
             {"phase": phase} if phase == "idle" else {**self.cycle, "phase": phase}
         )
-        if phase != "running":
+        if phase not in ("warming", "running", "cooling"):
             self.deadline = None
         cleaned = utc() if reset else None
         self.db.execute(
@@ -137,7 +174,9 @@ class Maintenance:
         keys = {"revision", "action", "onSite"}
         if action == "begin":
             keys.update(("minutes", "previousGear", "observedAt"))
-            if request.get("previousMode") == "thermostat":
+            if request.get("previousState") == "off":
+                keys.add("previousState")
+            elif request.get("previousMode") == "thermostat":
                 keys.update(
                     ("previousMode", "previousTargetC", "previousAutoStartStop")
                 )
@@ -162,65 +201,32 @@ class Maintenance:
                     or not 1 <= minutes <= 20
                 ):
                     raise ValueError("Need fresh observations and an idle cycle")
-                if thermostat:
-                    target = request["previousTargetC"]
-                    auto = request["previousAutoStartStop"]
-                    caps = s["capabilities"]
-                    if (
-                        s["mode"] != "thermostat"
-                        or gear is not None
-                        or s.get("gear") is not None
-                        or target != s.get("targetC")
-                        or auto != s.get("autoStartStop")
-                        or validate(s, "setMode", "gear")
-                        or validate(s, "setTargetC", target)
-                        or "setGear" not in caps["operations"]
-                        or not caps.get("gearRange")
-                        or caps["gearRange"][1] != 10
-                        or (caps.get("autoStartStop") and type(auto) is not bool)
-                        or (auto is not None and validate(s, "setAutoStartStop", auto))
-                    ):
-                        raise ValueError(
-                            "Need a running thermostat with restorable settings"
-                        )
-                    self.cycle = {
-                        "previousMode": "thermostat",
-                        "previousTargetC": target,
-                        "previousAutoStartStop": auto,
-                        "previousGear": None,
-                        **self.h.schedule.cleaning_context(started),
-                    }
+                if request.get("previousState") == "off":
+                    await self.start_off(s, gear, minutes, started)
                 else:
-                    if (
-                        type(gear) is not int
-                        or not 1 <= gear < 10
-                        or gear != s.get("gear")
-                        or validate(s, "setGear", 10)
-                        or validate(s, "setGear", gear)
-                    ):
+                    if thermostat:
+                        if (
+                            gear is not None
+                            or s.get("mode") != "thermostat"
+                            or request["previousTargetC"] != s.get("targetC")
+                            or request["previousAutoStartStop"]
+                            != s.get("autoStartStop")
+                        ):
+                            raise ValueError(
+                                "Need a running thermostat with restorable settings"
+                            )
+                    elif gear != s.get("gear") or type(gear) is not int:
                         raise ValueError("Need a running heater in a lower gear")
-                    self.cycle = {"previousMode": "gear", "previousGear": gear}
-                self.cycle.update(
-                    minutes=minutes,
-                    startedAt=datetime.fromtimestamp(started, UTC).isoformat(),
-                )
-                self.transition("starting")
-                deadline = time.monotonic() + 60 * minutes
-                epoch = self.h.epoch
-                try:
-                    if thermostat and not await self.command("setMode", "gear"):
-                        raise Conflict("Check physical heater")
-                    if epoch != self.h.epoch or not await self.command("setGear", 10):
-                        raise Conflict("Check physical heater")
-                    if epoch != self.h.epoch:
-                        raise Conflict("Check physical heater")
-                    self.deadline = deadline
-                    self.transition("running")
-                finally:
-                    if self.cycle["phase"] == "starting":
-                        self.transition("check")
+                    self.cycle = self.running_context(s, started)
+                    self.cycle.update(
+                        minutes=minutes,
+                        startedAt=datetime.fromtimestamp(started, UTC).isoformat(),
+                    )
+                    await self.enter_high()
             elif action == "end" and m["phase"] == "running":
                 await self.restore(False)
+            elif action == "end" and m["phase"] == "warming":
+                await self.finish_off(False)
             elif (action == "complete" and m["phase"] == "finished") or (
                 action == "dismiss" and m["phase"] in ("finished", "check")
             ):
@@ -234,6 +240,141 @@ class Maintenance:
             else:
                 raise Conflict("Invalid cycle transition")
             return self.snapshot()
+
+    def running_context(self, s, started):
+        caps = s["capabilities"]
+        if s.get("mode") == "thermostat":
+            target, auto = s.get("targetC"), s.get("autoStartStop")
+            if (
+                s.get("gear") is not None
+                or validate(s, "setMode", "gear")
+                or validate(s, "setTargetC", target)
+                or "setGear" not in caps["operations"]
+                or not caps.get("gearRange")
+                or caps["gearRange"][1] != 10
+                or (caps.get("autoStartStop") and type(auto) is not bool)
+                or (auto is not None and validate(s, "setAutoStartStop", auto))
+            ):
+                raise ValueError("Need a running thermostat with restorable settings")
+            return {
+                "previousMode": "thermostat",
+                "previousTargetC": target,
+                "previousAutoStartStop": auto,
+                "previousGear": None,
+                **self.h.schedule.cleaning_context(started),
+            }
+        gear = s.get("gear")
+        if (
+            type(gear) is not int
+            or not 1 <= gear < 10
+            or validate(s, "setGear", 10)
+            or validate(s, "setGear", gear)
+        ):
+            raise ValueError("Need a running heater in a lower gear")
+        return {"previousMode": "gear", "previousGear": gear}
+
+    async def start_off(self, s, gear, minutes, started):
+        caps = s["capabilities"]
+        if (
+            s["state"] != "off"
+            or gear is not None
+            or validate(s, "start", True)
+            or validate(s, "stop", True)
+            or not {"setGear", "setMode", "setTargetC"} <= set(caps["operations"])
+            or not caps.get("gearRange")
+            or caps["gearRange"][1] != 10
+            or (
+                caps.get("autoStartStop")
+                and "setAutoStartStop" not in caps["operations"]
+            )
+        ):
+            raise ValueError(
+                "Need a stopped heater with start, stop and restorable HH10 control"
+            )
+        self.cycle = {
+            "returnOff": True,
+            "minutes": minutes,
+            "startedAt": datetime.fromtimestamp(started, UTC).isoformat(),
+            **self.h.schedule.cleaning_context(started),
+        }
+        self.transition("starting")
+        epoch = self.h.epoch
+        try:
+            if not await self.command("start", True) or epoch != self.h.epoch:
+                raise Conflict("Check physical heater")
+            self.deadline = time.monotonic() + STARTUP_TIMEOUT
+            self.transition("warming")
+        finally:
+            if self.cycle["phase"] == "starting":
+                self.transition("check")
+
+    async def enter_high(self):
+        self.transition("starting")
+        epoch = self.h.epoch
+        try:
+            if self.cycle["previousMode"] == "thermostat" and not await self.command(
+                "setMode", "gear"
+            ):
+                raise Conflict("Check physical heater")
+            if epoch != self.h.epoch or not await self.command("setGear", 10):
+                raise Conflict("Check physical heater")
+            if epoch != self.h.epoch:
+                raise Conflict("Check physical heater")
+            self.deadline = time.monotonic() + 60 * self.cycle["minutes"]
+            self.transition("running")
+        finally:
+            if self.cycle["phase"] == "starting":
+                self.transition("check")
+
+    async def warm(self, s, now):
+        if not self.cycle.get("warmupStartedAt"):
+            if s["state"] == "running":
+                try:
+                    context = self.running_context(s, instant(self.cycle["startedAt"]))
+                except ValueError:
+                    self.cycle["issue"] = (
+                        "Default operating settings cannot be restored"
+                    )
+                    await self.finish_off(False, failed=True)
+                    return
+                for key in (
+                    "previousScheduleEnabled",
+                    "previousProfile",
+                    "previousScheduleEntry",
+                ):
+                    context[key] = self.cycle[key]
+                self.cycle.update(context, warmupStartedAt=utc())
+                self.deadline = now + WARMUP_SECONDS
+                self.transition("warming")
+            elif now >= self.deadline:
+                self.cycle["issue"] = (
+                    "Heater did not reach running state during startup"
+                )
+                await self.finish_off(False, failed=True)
+        elif now >= self.deadline:
+            # Verify the same running mode before raising the output after warm-up.
+            if s["state"] != "running" or s.get("mode") != self.cycle["previousMode"]:
+                self.transition("check")
+                return
+            await self.enter_high()
+
+    async def finish_off(self, elapsed, *, failed=False):
+        if self.cycle["phase"] != "restoring":
+            self.transition("restoring")
+        finish_phase = "check" if failed else "finished" if elapsed else "idle"
+        epoch = self.h.epoch
+        try:
+            if not await self.command("stop", True) or epoch != self.h.epoch:
+                raise Conflict("Check physical heater")
+            if self.h.snapshot()["state"] == "off":
+                self.transition(finish_phase)
+            else:
+                self.cycle["finishPhase"] = finish_phase
+                self.deadline = time.monotonic() + COOLDOWN_TIMEOUT
+                self.transition("cooling")
+        finally:
+            if self.cycle["phase"] == "restoring":
+                self.transition("check")
 
     async def restore(self, elapsed):
         s = self.h.snapshot()
@@ -293,7 +434,10 @@ class Maintenance:
                 self.cycle["restoredScheduleEnabled"] = self.h.schedule.profile[
                     "enabled"
                 ]
-            self.transition("finished" if elapsed else "idle")
+            if self.cycle.get("returnOff"):
+                await self.finish_off(elapsed)
+            else:
+                self.transition("finished" if elapsed else "idle")
         finally:
             if self.cycle["phase"] == "restoring":
                 self.transition("check")
@@ -304,9 +448,18 @@ class Maintenance:
         async with self.h.lock:
             if self.deadline is None:
                 return
-            if not self.h.snapshot()["connected"]:
+            s = self.h.snapshot()
+            now = time.monotonic()
+            if not s["connected"]:
                 self.transition("check")
-            elif time.monotonic() >= self.deadline:
+            elif self.cycle["phase"] == "warming":
+                await self.warm(s, now)
+            elif self.cycle["phase"] == "cooling":
+                if s["state"] == "off":
+                    self.transition(self.cycle["finishPhase"])
+                elif now >= self.deadline:
+                    self.transition("check")
+            elif now >= self.deadline:
                 await self.restore(True)
 
     async def run(self):

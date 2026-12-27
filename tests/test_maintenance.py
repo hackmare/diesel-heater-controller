@@ -7,6 +7,17 @@ from diesel_heater_controller.core import Heater, Store
 
 
 class Maintenance(unittest.TestCase):
+    def test_interrupted_warmup_and_cooldown_require_local_check(self):
+        for phase in ("warming", "cooling"):
+            with self.subTest(phase=phase):
+                store = Store(":memory:")
+                self.addCleanup(store.db.close)
+                h = Heater("one", Simulator(), {}, store)
+                h.maintenance.transition(phase)
+                recovered = Heater("one", Simulator(), {}, store)
+                self.assertEqual(recovered.maintenance.snapshot()["phase"], "check")
+                self.assertFalse(recovered.driver.writes)
+
     def test_observed_intervals_and_recovery(self):
         with tempfile.TemporaryDirectory() as folder:
             path = folder + "/test.sqlite"
