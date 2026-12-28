@@ -587,10 +587,14 @@ class Schedule:
             if action == "stop" and events.get("target", (0,))[0] <= stamp:
                 return
         cycle = h.maintenance.cycle
-        if cycle.get("previousMode") == "thermostat" and cycle["phase"] in (
+        if (
+            cycle.get("previousMode") == "thermostat" or cycle.get("returnOff")
+        ) and cycle["phase"] in (
             "starting",
+            "warming",
             "running",
             "restoring",
+            "cooling",
         ):
             return
         if "target" in events:

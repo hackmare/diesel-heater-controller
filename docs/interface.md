@@ -266,10 +266,20 @@ A gear-mode `begin` also takes `previousGear` matching the current gear
 `previousGear: null` plus `previousMode: "thermostat"`,
 `previousTargetC` and `previousAutoStartStop` matching the observation.
 Snapshots advertising `maintenance.thermostatStart: true` support this mode.
+For a heater that is off, controllers advertising `maintenance.offStart: true`
+also accept `previousState: "off"` and `previousGear: null`, with the same
+fresh observation and duration. Start and stop permissions are required.
 The operator assertion cannot verify location. Never automate this endpoint.
 
-The controller requires an already-running, fault-free heater and the
-permissions needed for HH10 and restoration. It temporarily switches a
+The controller requires a fault-free heater and the permissions needed for
+HH10 and restoration. When initiated from off, the controller verifies the
+start, waits for confirmed running telemetry, and warms up for five minutes
+(`warmupSeconds: 300`) at the normal operating setting before HH10. The
+`warming` phase reports `warmupStartedAt` after ignition. A failed or interrupted
+warm-up never automatically retries ignition or raises power. At cycle end,
+the default mode and settings are restored before normal shutdown; the
+`cooling` phase waits for an observed off state. Early cancellation during
+warm-up requests shutdown without entering HH10. It temporarily switches a
 thermostat to gear mode and verifies each command before proceeding. A
 monotonic timer bounds the supervised run. At expiry or on `end`, it restores
 the previous gear or thermostat mode and known automatic start/stop setting,
@@ -283,8 +293,8 @@ cutoff. Scheduled power changes and factory timers remain in effect and can inte
 the run. Temperature changes during ordinary gear mode can be rejected.
 
 Responses and maintenance events include the new revision and phase.
-During starting, running and restoring, monitor the panel. A full timed return
-with verified readback enters finished. Only `complete` from finished records
+During starting, warming, running, restoring and cooling, monitor the panel. A full timed return
+with verified readback (and completed shutdown if started from off) enters finished. Only `complete` from finished records
 cleaning and resets the counter. Ending early keeps the hours. An interruption,
 manual override, unverified return or controller restart during a cycle enters
 check. Inspect the heater immediately and lower power locally if needed.

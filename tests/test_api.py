@@ -173,6 +173,187 @@ class API(unittest.IsolatedAsyncioTestCase):
         await self.h.maintenance.tick()
         self.assertEqual(driver.writes, [("setMode", "gear")])
 
+    def off_cleaning_request(self):
+        self.h.driver.data.update(state="off", mode=None, gear=None)
+        self.h.publish(self.h.driver.data)
+        return {
+            "action": "begin",
+            "onSite": True,
+            "revision": self.h.maintenance.snapshot()["revision"],
+            "minutes": 1,
+            "previousGear": None,
+            "previousState": "off",
+            "observedAt": self.h.data["observedAt"],
+        }
+
+    async def test_cleaning_from_off_warms_restores_and_waits_for_cooldown(self):
+        request = self.off_cleaning_request()
+        driver = self.h.driver
+        apply = driver.apply
+
+        async def cooldown(op, value):
+            if op == "stop":
+                driver.writes.append((op, value))
+                driver.data.update(state="cooling", mode=None, gear=None)
+                driver.wake.set()
+            else:
+                await apply(op, value)
+
+        driver.apply = cooldown
+        m = self.h.maintenance
+        self.assertTrue((await m.action(request))["offStart"])
+        self.assertEqual(m.snapshot()["phase"], "warming")
+        await m.tick()
+        self.assertTrue(m.snapshot()["warmupStartedAt"])
+        self.assertGreaterEqual(m.snapshot()["remainingSeconds"], 299)
+        self.assertEqual(driver.writes, [("start", True)])
+        await m.tick()
+        self.assertEqual(driver.writes, [("start", True)])
+        m.deadline = 0
+        await m.tick()
+        self.assertEqual(self.h.data["gear"], 10)
+        self.assertEqual(m.snapshot()["phase"], "running")
+        self.assertGreaterEqual(m.snapshot()["remainingSeconds"], 59)
+        m.deadline = 0
+        await m.tick()
+        self.assertEqual(m.snapshot()["phase"], "cooling")
+        self.assertEqual(
+            driver.writes,
+            [
+                ("start", True),
+                ("setMode", "gear"),
+                ("setGear", 10),
+                ("setMode", "thermostat"),
+                ("stop", True),
+            ],
+        )
+        self.assertIsNone(m.snapshot()["lastCleanedAt"])
+        driver.data.update(state="off")
+        self.h.publish(driver.data)
+        await m.tick()
+        self.assertEqual(m.snapshot()["phase"], "finished")
+        self.assertTrue(m.snapshot()["returnOff"])
+        self.assertEqual(self.h.data["state"], "off")
+
+    async def test_cleaning_from_off_waits_for_ignition_before_warmup(self):
+        request = self.off_cleaning_request()
+        driver = self.h.driver
+        apply = driver.apply
+
+        async def ignition(op, value):
+            await apply(op, value)
+            if op == "start":
+                driver.data.update(state="starting")
+
+        driver.apply = ignition
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        self.assertNotIn("warmupStartedAt", m.snapshot())
+        self.assertEqual(driver.writes, [("start", True)])
+        driver.data.update(state="running")
+        self.h.publish(driver.data)
+        await m.tick()
+        self.assertIn("warmupStartedAt", m.snapshot())
+        self.assertGreaterEqual(m.snapshot()["remainingSeconds"], 299)
+        self.assertEqual(driver.writes, [("start", True)])
+
+    async def test_startup_timeout_requests_stop_without_high_power(self):
+        request = self.off_cleaning_request()
+        driver = self.h.driver
+        apply = driver.apply
+
+        async def ignition(op, value):
+            await apply(op, value)
+            if op == "start":
+                driver.data.update(state="starting")
+
+        driver.apply = ignition
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        m.deadline = 0
+        await m.tick()
+        self.assertEqual(self.h.data["state"], "off")
+        self.assertEqual(m.snapshot()["phase"], "check")
+        self.assertIn("did not reach", m.snapshot()["issue"])
+        self.assertEqual(driver.writes, [("start", True), ("stop", True)])
+
+    async def test_scheduled_stop_interrupts_warmup(self):
+        request = self.off_cleaning_request()
+        due = datetime.now(timezone.utc) + timedelta(seconds=2)
+        self.h.schedule.save(
+            {
+                **self.h.schedule.profile,
+                "enabled": True,
+                "zone": "UTC",
+                "entries": [{"at": due.isoformat(), "action": "stop"}],
+            }
+        )
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        await asyncio.sleep(2.3)
+        await self.h.schedule.tick(due.timestamp() + 0.3)
+        self.assertEqual(self.h.data["state"], "off")
+        self.assertEqual(m.snapshot()["phase"], "check")
+        self.assertEqual(self.h.driver.writes, [("start", True), ("stop", True)])
+        await m.tick()
+        self.assertEqual(self.h.driver.writes, [("start", True), ("stop", True)])
+
+    async def test_cancel_warmup_stops_without_high_power(self):
+        request = self.off_cleaning_request()
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        await m.action(
+            {"action": "end", "revision": m.snapshot()["revision"], "onSite": True}
+        )
+        self.assertEqual(self.h.data["state"], "off")
+        self.assertEqual(m.snapshot()["phase"], "idle")
+        self.assertEqual(self.h.driver.writes, [("start", True), ("stop", True)])
+        self.assertIsNone(m.snapshot()["lastCleanedAt"])
+
+    async def test_warmup_disconnect_does_not_send_high_power(self):
+        request = self.off_cleaning_request()
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        self.h.publish(None)
+        await m.tick()
+        self.assertEqual(m.snapshot()["phase"], "check")
+        self.assertEqual(self.h.driver.writes, [("start", True)])
+
+    async def test_cleaning_from_off_restores_default_gear_before_stop(self):
+        request = self.off_cleaning_request()
+        driver = self.h.driver
+        apply = driver.apply
+
+        async def gear_start(op, value):
+            await apply(op, value)
+            if op == "start":
+                driver.data.update(mode="gear", gear=3)
+
+        driver.apply = gear_start
+        m = self.h.maintenance
+        await m.action(request)
+        await m.tick()
+        self.assertEqual(m.snapshot()["previousGear"], 3)
+        m.deadline = 0
+        await m.tick()
+        m.deadline = 0
+        await m.tick()
+        self.assertEqual(
+            driver.writes,
+            [
+                ("start", True),
+                ("setGear", 10),
+                ("setGear", 3),
+                ("stop", True),
+            ],
+        )
+        self.assertEqual(m.snapshot()["phase"], "finished")
+
     async def test_cleaning_resumes_a_temperature_change_due_during_run(self):
         request = self.thermostat_cleaning_request()
         due = datetime.now(timezone.utc) + timedelta(seconds=2)
